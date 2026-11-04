@@ -1023,6 +1023,13 @@ const TRANSLATIONS = {
     title: "代码评审",
     description: "代码缺陷检测",
     loading: "加载中...",
+    modelSelector: {
+      title: "检测模型",
+      switched: "已切换到",
+      switchFailed: "切换失败",
+      noPermission: "仅管理员可切换检测模型",
+      lockedWhileRunning: "检测进行中，无法切换模型",
+    },
     config: {
       title: "配置",
       directory: "目标目录",

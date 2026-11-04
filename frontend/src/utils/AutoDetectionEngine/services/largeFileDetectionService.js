@@ -36,8 +36,13 @@ export const MAX_CHUNK_CHARS = 120000;
  * 3~6 分钟，长尾达 6m35s；串行链上偶发接近两块叠加。5 分钟会误杀长尾块
  * 导致该块被 abort（"Direct AI request was cancelled"）整轮无结果。
  * 提到 900000（15 分钟）以覆盖长尾；与 dualModeAIAdapter 10 分钟档拉开余量。
+ *
+ * 2026-10-26 再提到 2700000（45 分钟）：DeepSeek(MLX) 长思考块自然生成可超
+ * 15 分钟，固定总量超时会掐掉合法慢块并触发"前端掐断→MLX 孤儿继续算→
+ * 重试请求排队→再超时"的黑洞循环。空闲判断统一交给 dualModeAIAdapter 的
+ * 10 分钟无数据看门狗，本超时仅作总量兜底，与代理端 PROXY_TOTAL_TIMEOUT 对齐。
  */
-const CHAT_TIMEOUT = 900000;
+const CHAT_TIMEOUT = 2700000;
 
 /**
  * 估算文件规模：token 近似（字符/4）与行数取较大者。

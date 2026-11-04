@@ -960,6 +960,15 @@ class DetectionService {
   }
 
   /**
+   * Get the AutoDetectionEngine instance (may be null if not yet initialized).
+   * 供模型选择等功能调用 engine 的 applyModelOverride 等 API。
+   * @returns {AutoDetectionEngine|null}
+   */
+  getEngine() {
+    return this.engine;
+  }
+
+  /**
    * Reset service state
    */
   reset() {

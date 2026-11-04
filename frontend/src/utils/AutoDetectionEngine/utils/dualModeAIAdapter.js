@@ -7,7 +7,7 @@
  */
 
 import { AIAdapter } from './aiAdapter.js';
-import { getAIMode, getAIConfig, AI_MODES } from '../config/aiModeConfig.js';
+import { getAIMode, getAIConfig, setRuntimeAIConfigOverride, AI_MODES } from '../config/aiModeConfig.js';
 import { AUTH_TOKEN } from '../../../utils/constants.js';
 import { isKeycloakEnabled, getToken } from '../../../utils/keycloak.js';
 
@@ -37,6 +37,7 @@ export class DirectAIAdapter {
     this.model = config.model;
     this.temperature = config.temperature || 0;
     this.apiKey = config.apiKey || null;
+    this.numCtx = config.numCtx || 16384;
   }
 
   /**
@@ -86,39 +87,68 @@ export class DirectAIAdapter {
   }
 
   /**
-   * Create an AbortController with idle-watchdog + total-cap timeout.
-   * 空闲看门狗（memory 17761769）：超过 IDLE 超时“没有任何数据流动”才 abort（流式 token 计为活动）；
-   * TOTAL 超时作绝对上限兜底，防止请求永久挂起。
-   * 返回的 resetIdle() 必须在每次收到数据（流式 chunk）时调用以重置空闲计时。
+   * Create an AbortController with idle watchdog and total timeout.
+   *
+   * 慢模型（如 DeepSeek MLX 默认开思考，单块自然耗时 15-25 分钟）会被固定
+   * 10 分钟总量超时误杀，因此改为：
+   * - idle watchdog：持续 10 分钟无任何新数据才掐（流式读循环每次收到数据调 touch() 重置）
+   * - total timeout：45 分钟总量兜底
+   *
    * @private
    * @param {Object} options - Options containing optional signal
-   * @param {number} [idleMs=600000] - 空闲超时（默认 10 分钟）
-   * @param {number} [totalMs=2700000] - 总量兜底（默认 45 分钟）
-   * @returns {{controller: AbortController, resetIdle: Function, clear: Function}}
+   * @param {Object} [timeouts] - Timeout configuration
+   * @param {number} [timeouts.idleTimeoutMs=600000] - Idle watchdog (no data) in ms
+   * @param {number} [timeouts.totalTimeoutMs=2700000] - Total request timeout in ms
+   * @returns {{ controller: AbortController, touch: () => void, stopIdle: () => void }}
    */
-  _createAbortController(options, idleMs = 10 * 60 * 1000, totalMs = 45 * 60 * 1000) {
+  _createAbortController(options, timeouts = {}) {
+    const {
+      idleTimeoutMs = 10 * 60 * 1000,
+      totalTimeoutMs = 45 * 60 * 1000,
+    } = timeouts;
     const controller = new AbortController();
+    let idleTimer = null;
+    let totalTimer = null;
+
+    const clearTimers = () => {
+      clearTimeout(idleTimer);
+      clearTimeout(totalTimer);
+    };
+    const abortWithReason = (reason) => {
+      if (controller.signal.aborted) return;
+      clearTimers();
+      controller.abort(new DOMException(reason, 'TimeoutError'));
+    };
+    /** Reset the idle watchdog (call on every received chunk). */
+    const touch = () => {
+      if (controller.signal.aborted) return;
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(
+        () =>
+          abortWithReason(
+            `Direct AI request idle timeout (${Math.round(idleTimeoutMs / 60000)} min without data)`
+          ),
+        idleTimeoutMs
+      );
+    };
+    /** Disable the idle watchdog (for non-streaming waits, e.g. response.json()). */
+    const stopIdle = () => clearTimeout(idleTimer);
+
     if (options.signal) {
-      options.signal.addEventListener('abort', () => controller.abort());
+      options.signal.addEventListener('abort', () => {
+        clearTimers();
+        controller.abort();
+      });
     }
-    const _hardTimer = setTimeout(() => {
-      controller.abort(new Error(`Direct AI request exceeded total timeout (${totalMs}ms)`));
-    }, totalMs);
-    let _idleTimer = setTimeout(() => {
-      controller.abort(new Error(`Direct AI request idle timeout (no data for ${idleMs}ms)`));
-    }, idleMs);
-    // 把看门狗控制方法挂在 controller 上，读取循环直接调用，调用点无需改签名
-    controller.resetIdle = () => {
-      clearTimeout(_idleTimer);
-      _idleTimer = setTimeout(() => {
-        controller.abort(new Error(`Direct AI request idle timeout (no data for ${idleMs}ms)`));
-      }, idleMs);
-    };
-    controller.clear = () => {
-      clearTimeout(_hardTimer);
-      clearTimeout(_idleTimer);
-    };
-    return controller;
+    totalTimer = setTimeout(
+      () =>
+        abortWithReason(
+          `Direct AI request total timeout (${Math.round(totalTimeoutMs / 60000)} min)`
+        ),
+      totalTimeoutMs
+    );
+    touch();
+    return { controller, touch, stopIdle };
   }
 
   /**
@@ -208,10 +238,19 @@ export class DirectAIAdapter {
       };
 
       const reqConfig = this._buildRequestConfig(requestBody);
+      // Ollama 格式带上 num_ctx 建议（16K）：过大（如 32768）会被显存受限的
+      // ollama 静默降级截断输入导致空报告；代理端 body.options.num_ctx 优先。
+      if (reqConfig.apiEndpoint === '/api/chat') {
+        requestBody.options = { num_ctx: this.numCtx };
+      } else if (useStreaming) {
+        // OpenAI 兼容流式默认不返回 usage（token 统计只能估算），显式请求携带；
+        // 代理对 OpenAI 格式原样转发，最后一块会带 usage，由 _parseStreamChunk 解析。
+        requestBody.stream_options = { include_usage: true };
+      }
       this._logRequestDiagnostics(messages, requestBody, reqConfig);
 
       const requestStartTime = Date.now();
-      const controller = this._createAbortController(options);
+      const { controller, touch, stopIdle } = this._createAbortController(options);
 
       const response = await fetch(reqConfig.fullUrl, {
         method: 'POST',
@@ -236,7 +275,7 @@ export class DirectAIAdapter {
       // Streaming path: collect full response from SSE stream (keeps nginx alive)
       if (useStreaming) {
         console.log('\n✅ Response OK, collecting streaming response...');
-        const { fullContent, tokenUsage, chunkCount } = await this._collectStreamResponse(response, controller);
+        const { fullContent, tokenUsage, chunkCount } = await this._collectStreamResponse(response, touch);
 
         console.log('\n✅ Streaming response collected:');
         console.log('  - Total chunks:', chunkCount);
@@ -256,6 +295,9 @@ export class DirectAIAdapter {
       // Non-streaming path (direct HTTP, no proxy, no nginx)
       console.log('\n✅ Response OK, parsing JSON...');
 
+      // 非流式等待（response.json() 会阻塞到推理完成）期间无 touch 点，
+      // 关闭空闲看门狗，改由总量超时兜底，避免慢模型被误杀。
+      stopIdle();
       const data = await response.json();
       console.log('\n🔍 Raw response diagnostics:');
       console.log('  - Top-level keys:', Object.keys(data || {}));
@@ -276,9 +318,9 @@ export class DirectAIAdapter {
       return { content, usage, done: true, fullText: content };
 
     } catch (error) {
-      if (error.name === 'AbortError') {
-        console.log('⚠️ Direct AI request was cancelled');
-        throw new Error('Direct AI request was cancelled');
+      if (error.name === 'AbortError' || error.name === 'TimeoutError') {
+        console.log('⚠️ Direct AI request was cancelled/timed out:', error.message);
+        throw new Error(error.message || 'Direct AI request was cancelled');
       }
       console.error('❌ DirectAIAdapter error:', error);
       throw error;
@@ -289,9 +331,10 @@ export class DirectAIAdapter {
    * Collect a full response from an SSE stream (non-yielding, used by chat()).
    * @private
    * @param {Response} response - Fetch response with readable stream
+   * @param {() => void} [touch] - Idle watchdog reset callback (called on every chunk)
    * @returns {Promise<{fullContent: string, tokenUsage: Object|null, chunkCount: number}>}
    */
-  async _collectStreamResponse(response, controller) {
+  async _collectStreamResponse(response, touch = null) {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
@@ -305,6 +348,7 @@ export class DirectAIAdapter {
         if (done) break;
         if (controller?.resetIdle) controller.resetIdle();   // 收到任意数据即视为活动
 
+        touch?.();
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
         buffer = lines.pop() || '';
@@ -389,10 +433,16 @@ export class DirectAIAdapter {
       };
 
       const reqConfig = this._buildRequestConfig(requestBody);
+      if (reqConfig.apiEndpoint === '/api/chat') {
+        requestBody.options = { num_ctx: this.numCtx };
+      } else {
+        // OpenAI 兼容流式默认不返回 usage，显式请求携带（token 统计走真实值）
+        requestBody.stream_options = { include_usage: true };
+      }
       this._logRequestDiagnostics(messages, requestBody, reqConfig);
 
       const requestStartTime = Date.now();
-      const controller = this._createAbortController(options);
+      const { controller, touch } = this._createAbortController(options);
 
       const response = await fetch(reqConfig.fullUrl, {
         method: 'POST',
@@ -442,7 +492,7 @@ export class DirectAIAdapter {
             break;
           }
 
-          controller.resetIdle();   // 收到任意 chunk 即视为活动，重置空闲计时器
+          touch?.();
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split('\n');
           buffer = lines.pop() || '';
@@ -509,9 +559,9 @@ export class DirectAIAdapter {
         console.log('🔓 Reader lock released');
       }
     } catch (error) {
-      if (error.name === 'AbortError') {
-        console.log('⚠️ Direct AI request was cancelled');
-        throw new Error('Direct AI request was cancelled');
+      if (error.name === 'AbortError' || error.name === 'TimeoutError') {
+        console.log('⚠️ Direct AI request was cancelled/timed out:', error.message);
+        throw new Error(error.message || 'Direct AI request was cancelled');
       }
       console.error('❌ DirectAIAdapter error:', error);
       throw error;
@@ -661,6 +711,28 @@ export class DualModeAIAdapter {
     this.mode = newMode;
     this.config = getAIConfig();
     this.initAdapter();
+  }
+
+  /**
+   * Apply a runtime model override (code detection model selection feature).
+   *
+   * 写入 aiModeConfig 的 runtimeOverride 并重建内部 DirectAIAdapter，
+   * 之后的 chat/streamChat 请求即使用新模型。引擎单例持有本适配器，
+   * 检测会话进行中调用会导致前后块模型不一致，调用方须在 running 状态下禁止切换。
+   *
+   * @param {{ model: string|null, url?: string|null, numCtx?: number }|null} override
+   *   null / model 为 null 时回退 VITE 内联默认模型。
+   */
+  applyModelOverride(override) {
+    console.log(
+      '🔄 Applying AI model override:',
+      override?.model || '(default)'
+    );
+    setRuntimeAIConfigOverride(override);
+    this.config = getAIConfig();
+    if (this.mode === AI_MODES.DIRECT) {
+      this.initAdapter();
+    }
   }
 
   /**

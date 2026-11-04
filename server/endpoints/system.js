@@ -11,6 +11,8 @@ const {
   userFromSession,
   multiUserMode,
   queryParams,
+  safeJsonParse,
+  isValidUrl,
 } = require("../utils/http");
 const { handleAssetUpload, handlePfpUpload } = require("../utils/files/multer");
 const { v4 } = require("uuid");
@@ -479,6 +481,89 @@ function systemEndpoints(app) {
       try {
         const online = await new CollectorApi().online();
         response.sendStatus(online ? 200 : 503);
+      } catch (e) {
+        console.error(e.message, e);
+        response.sendStatus(500).end();
+      }
+    }
+  );
+
+  // 代码检测（direct AI 模式）模型选择配置
+  // GET：所有人可读（检测页要显示当前模型）；apiKey 不回传明文，仅回 hasApiKey
+  app.get(
+    "/system/direct-ai-config",
+    [validatedRequest, flexUserRoleValid([ROLES.all])],
+    async (_, response) => {
+      try {
+        const raw =
+          (await SystemSettings.get({ label: "direct_ai_config" }))?.value ??
+          null;
+        const cfg = raw ? safeJsonParse(raw, {}) || {} : {};
+        response.status(200).json({
+          model: cfg.model ?? null, // null = 未配置，前端回退 VITE 内联默认
+          url: cfg.url ?? null,
+          hasApiKey: !!cfg.apiKey,
+        });
+      } catch (e) {
+        console.error(e.message, e);
+        response.sendStatus(500).end();
+      }
+    }
+  );
+
+  // POST：admin/manager 写入；部分更新语义（未传字段保留原值，显式传 null 才清除）
+  app.post(
+    "/system/direct-ai-config",
+    [validatedRequest, flexUserRoleValid([ROLES.admin, ROLES.manager])],
+    async (request, response) => {
+      try {
+        const { model, url, apiKey } = reqBody(request);
+
+        if (
+          model !== undefined &&
+          model !== null &&
+          (typeof model !== "string" || !model.trim())
+        ) {
+          response
+            .status(400)
+            .json({ success: false, error: "model must be a non-empty string or null" });
+          return;
+        }
+        if (
+          url !== undefined &&
+          url !== null &&
+          (typeof url !== "string" || !isValidUrl(url))
+        ) {
+          response
+            .status(400)
+            .json({ success: false, error: "url must be a valid http(s) URL or null" });
+          return;
+        }
+        if (
+          apiKey !== undefined &&
+          apiKey !== null &&
+          typeof apiKey !== "string"
+        ) {
+          response
+            .status(400)
+            .json({ success: false, error: "apiKey must be a string or null" });
+          return;
+        }
+
+        const raw =
+          (await SystemSettings.get({ label: "direct_ai_config" }))?.value ??
+          null;
+        const old = raw ? safeJsonParse(raw, {}) || {} : {};
+        const next = {
+          model: model !== undefined ? model ?? null : old.model ?? null,
+          url: url !== undefined ? url ?? null : old.url ?? null,
+          apiKey: apiKey !== undefined ? apiKey ?? null : old.apiKey ?? null,
+        };
+
+        const { success, error } = await SystemSettings.updateSettings({
+          direct_ai_config: JSON.stringify(next),
+        });
+        response.status(success ? 200 : 500).json({ success, error });
       } catch (e) {
         console.error(e.message, e);
         response.sendStatus(500).end();

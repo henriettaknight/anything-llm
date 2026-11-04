@@ -12,9 +12,10 @@
  */
 
 const { Agent } = require("undici");
-const { userFromSession } = require("../utils/http");
+const { userFromSession, safeJsonParse } = require("../utils/http");
 const { recordUsage } = require("../utils/usageLogs");
 const { resolveThink } = require("../utils/helpers/chat/think");
+const { SystemSettings } = require("../models/systemSettings");
 
 // 空闲看门狗超时（memory 17761769 / issue 63156562）：
 // - IDLE_TIMEOUT：超过该时长“没有任何数据流动”才掐断（流式 token / keepalive 计为活动），
@@ -145,8 +146,18 @@ function directAiProxyEndpoints(app) {
           });
         }
 
-        // Resolve API key: frontend-passed > server env > none
-        const resolvedApiKey = apiKey || null;
+        // Resolve API key: system_settings（服务端持有，前端不可见）> frontend-passed > none
+        let savedApiKey = null;
+        try {
+          const raw =
+            (await SystemSettings.get({ label: "direct_ai_config" }))?.value ??
+            null;
+          const cfg = raw ? safeJsonParse(raw, {}) || {} : {};
+          savedApiKey = cfg.apiKey || null;
+        } catch (_) {
+          /* system_settings 读取失败时忽略，回退前端传的 key */
+        }
+        const resolvedApiKey = savedApiKey || apiKey || null;
 
         console.log('[DirectAIProxy] Proxying request to:', url);
         console.log('[DirectAIProxy] Has API Key:', !!resolvedApiKey);

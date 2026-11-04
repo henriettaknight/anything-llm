@@ -3,6 +3,10 @@ import { useTranslation } from "react-i18next";
 import AutoDetectionAPI from "@/models/autodetection";
 import configService from "@/services/autoDetection/configService";
 import { reportGenerationService } from "@/utils/AutoDetectionEngine/services/reportGenerationService";
+import { setRuntimeAIConfigOverride } from "@/utils/AutoDetectionEngine/config/aiModeConfig.js";
+import detectionService from "@/services/autoDetection/detectionService.js";
+import DirectAiConfig from "@/models/directAiConfig";
+import ModelSelector from "@/components/AutoDetection/ModelSelector";
 import ConfigPanel from "./ConfigPanel";
 import StatusPanel from "./StatusPanel";
 import UsageReportPanel from "./UsageReportPanel";
@@ -37,6 +41,33 @@ export default function AutoDetectionContainer() {
   useEffect(() => {
     loadInitialData();
   }, []);
+
+  const applyModelOverride = useCallback((override) => {
+    try {
+      const engine = detectionService.getEngine?.();
+      if (engine?.applyModelOverride?.(override)) return;
+      setRuntimeAIConfigOverride(override);
+    } catch (e) {
+      console.error("Failed to apply model override:", e);
+    }
+  }, []);
+
+  // 模型选择：加载服务端 direct_ai_config 并注入运行时覆盖层。
+  // 引擎已初始化则热切换适配器；未初始化则写入 aiModeConfig 模块状态，
+  // 后续 initializeAIService 构造 DualModeAIAdapter 时自然带上。
+  useEffect(() => {
+    (async () => {
+      try {
+        const cfg = await DirectAiConfig.get();
+        if (cfg && !cfg.error) {
+          applyModelOverride({ model: cfg.model ?? null, url: cfg.url ?? null });
+        }
+      } catch (e) {
+        console.error("Failed to load direct AI config:", e);
+        /* 加载失败保持 VITE 内联默认，行为与未配置时一致 */
+      }
+    })();
+  }, [applyModelOverride]);
 
   // Cleanup on unmount
   useEffect(() => {
@@ -545,10 +576,14 @@ export default function AutoDetectionContainer() {
       <div className="flex-1 overflow-y-auto p-6">
         <div className="max-w-6xl mx-auto space-y-6">
           {/* Header */}
-          <div className="mb-8">
+          <div className="mb-8 flex items-center justify-between">
             <h1 className="text-3xl font-bold text-theme-text-primary mb-2">
               {t("autodetection.title", "Auto Detection")}
             </h1>
+            <ModelSelector
+              disabled={status.status === "running"}
+              onModelChanged={applyModelOverride}
+            />
           </div>
 
           {/* Error Message */}

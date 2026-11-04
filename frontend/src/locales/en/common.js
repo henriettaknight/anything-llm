@@ -1138,6 +1138,13 @@ const TRANSLATIONS = {
     description: "Code defect detection",
     loading: "Loading...",
     error: "Error",
+    modelSelector: {
+      title: "Detection Model",
+      switched: "Switched to",
+      switchFailed: "Switch failed",
+      noPermission: "Only admins can switch the detection model",
+      lockedWhileRunning: "Detection is running, model switching is locked",
+    },
     config: {
       title: "Configuration",
       directory: "Target Directory",

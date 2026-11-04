@@ -61,6 +61,9 @@ const SystemSettings = {
 
     // Hub settings
     "hub_api_key",
+
+    // Code detection (direct AI mode) model selection
+    "direct_ai_config",
   ],
   validations: {
     footer_data: (updates) => {
@@ -201,6 +204,42 @@ const SystemSettings = {
       if (prompt.trim() === SystemSettings.saneDefaultSystemPrompt)
         return SystemSettings.saneDefaultSystemPrompt;
       return String(prompt.trim());
+    },
+    direct_ai_config: (update) => {
+      // 代码检测（direct AI 模式）模型选择配置。
+      // 期望 JSON 字符串：{ model: string|null, url: string|null, apiKey: string|null }
+      // 非法输入一律落 null（前端回退到 VITE 内联默认模型，行为与未配置时一致）。
+      try {
+        const cfg =
+          typeof update === "string" ? safeJsonParse(update, null) : update;
+        if (!cfg || typeof cfg !== "object") return null;
+        if (
+          cfg.model !== null &&
+          cfg.model !== undefined &&
+          typeof cfg.model !== "string"
+        )
+          return null;
+        if (cfg.url !== null && cfg.url !== undefined) {
+          if (typeof cfg.url !== "string" || !isValidUrl(cfg.url)) return null;
+        }
+        if (
+          cfg.apiKey !== null &&
+          cfg.apiKey !== undefined &&
+          typeof cfg.apiKey !== "string"
+        )
+          return null;
+        return JSON.stringify({
+          model: cfg.model ?? null,
+          url: cfg.url ?? null,
+          apiKey: cfg.apiKey ?? null,
+        });
+      } catch (e) {
+        console.error(
+          "Failed to run validation function on direct_ai_config",
+          e.message
+        );
+        return null;
+      }
     },
   },
   currentSettings: async function () {

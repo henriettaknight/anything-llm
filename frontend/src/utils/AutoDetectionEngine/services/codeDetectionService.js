@@ -527,6 +527,12 @@ export async function detectDefectsInFile(fileInfo, directoryHandle, projectType
         if (result && result.coverage) {
           const cov = result.coverage;
           serverLog?.info(`[大文件闸门·方案5] 完成：缺陷 ${result.defects.length}，成功块 ${cov.successChunks}/${cov.totalChunks}`);
+          if (cov.failedChunks > 0) {
+            recordDetectionFailure(
+              `${fileInfo.name}(头+实现分块)`,
+              `分块失败 ${cov.failedChunks}/${cov.totalChunks}: ${(cov.failedReasons || []).join('; ')}`
+            );
+          }
         }
         return result ? result.defects : [];
       }
@@ -568,6 +574,12 @@ export async function detectDefectsInFile(fileInfo, directoryHandle, projectType
           serverLog?.info(`[大文件闸门] ${fileInfo.name} 分块完成：缺陷 ${chunkResult.defects.length}，成功块 ${cov.successChunks}/${cov.totalChunks}，覆盖行 ${cov.coveredLines}/${cov.totalLines}`);
           if (!cov.fullyCovered) {
             serverLog?.warn(`[大文件闸门] ${fileInfo.name} 存在未覆盖分块（覆盖率不足），缺陷可能不完整`);
+          }
+          if (cov.failedChunks > 0) {
+            recordDetectionFailure(
+              `${fileInfo.name}(分块)`,
+              `分块失败 ${cov.failedChunks}/${cov.totalChunks}: ${(cov.failedReasons || []).join('; ')}`
+            );
           }
         }
         return chunkResult ? chunkResult.defects : [];
@@ -705,7 +717,11 @@ Note: each line in the block is prefixed with its real line number; for \`lines\
     // 单次 LLM 检测存在固有随机性（实测单次召回仅 ~45%），多次采样后按位置合并去重，
     // 可把召回率提升到 ~85%，并让 gui.h 等头文件缺陷稳定出现。
     const SAMPLE_COUNT = (projectType === 'ts' || projectType === 'ts_famegame') ? 1 : 2;
-    const timeout = 300000; // 300 seconds per sample
+    // 2026-10-26 从 300000（5 分钟）提到 2700000（45 分钟）：DeepSeek(MLX) 长思考块
+    // 自然生成可超 15 分钟，5 分钟必超时导致整文件路径采样全灭、静默返回 0 缺陷。
+    // 空闲判断交给 dualModeAIAdapter 的 10 分钟无数据看门狗，此处仅作总量兜底，
+    // 与 largeFileDetectionService.CHAT_TIMEOUT / 代理端 PROXY_TOTAL_TIMEOUT 对齐。
+    const timeout = 2700000; // 45 minutes per sample (total cap; idle watchdog lives in adapter)
 
     // 单次采样的封装：调用一次 AI，返回 {content, usage}（失败/超时返回 null，不中断其它采样）
     const runSingleSample = async (sampleIdx) => {
@@ -779,6 +795,11 @@ Note: each line in the block is prefixed with its real line number; for \`lines\
         userMessage,
         moduleName,
         lineStats
+      );
+      // 显式记录失败，杜绝"采样全灭被当 0 缺陷出报告"（空报告事故根因之一）
+      recordDetectionFailure(
+        fileInfo.name,
+        `全部 ${SAMPLE_COUNT} 次采样失败（超时/错误，单次上限 ${timeout / 60000} 分钟），缺陷数不完整`
       );
       return [];
     }
@@ -1926,6 +1947,31 @@ function parseLooseFormatDefects(response, filePath) {
  * @param {string} projectType - Project type ('ue_cpp' or 'ue_blueprint')
  * @returns {Promise<CodeDetectionReport>} - Detection report
  */
+
+/**
+ * 检测失败记录（跨函数收集，detectDefectsInFiles 结束时汇总进 report.failures）。
+ * 背景：失败块/文件被静默吞掉、按"0 缺陷"出报告，是多次空报告事故的共同根因，
+ * 这里集中显式化，保证报告可见"哪些块失败了"而不是无声漏检。
+ */
+const detectionFailures = [];
+
+/**
+ * 记录一次检测失败（文件级或块级）
+ * @param {string} scope - 失败范围（文件名或"文件名/块x"）
+ * @param {string} message - 失败原因
+ */
+export function recordDetectionFailure(scope, message) {
+  detectionFailures.push({ scope, message: String(message), at: new Date().toISOString() });
+}
+
+/**
+ * 取走并清空当前累积的失败记录（供 detectDefectsInFiles 汇总）
+ * @returns {Array<{scope: string, message: string, at: string}>}
+ */
+export function consumeDetectionFailures() {
+  return detectionFailures.splice(0);
+}
+
 export async function detectDefectsInFiles(files, directoryHandle, onProgress, projectType) {
   // Validate required parameters
   if (!projectType) {
@@ -1938,6 +1984,7 @@ export async function detectDefectsInFiles(files, directoryHandle, onProgress, p
     filesScanned: files.length,
     defectsFound: 0,
     defects: [],
+    failures: [], // 检测失败的文件/块清单（非空时缺陷数不完整，见下方汇总）
     projectType: projectType,
     summary: (projectType === 'ts' || projectType === 'ts_famegame') ? {
       type: 0, react: 0, async: 0, state: 0, leak: 0, security: 0, null: 0,
@@ -1976,8 +2023,10 @@ export async function detectDefectsInFiles(files, directoryHandle, onProgress, p
 
   serverLog?.info(`开始检测 ${files.length} 个文件的缺陷... (项目类型: ${projectType})`);
   
-  // Batch detection to avoid sending too many requests at once
-  const batchSize = 3; // Detect 3 files at a time
+  // 串行检测（每批 1 个文件）：AI 后端均为单并发（MLX 1 PP / ollama OLLAMA_NUM_PARALLEL=1），
+  // 并发发送只会造成服务端排队；排队请求长时间等不到流数据会被代理看门狗掐断，
+  // 触发"超时→重试→更排队"的雪崩（2026-10-26 DeepSeek 事故）。
+  const batchSize = 1; // Detect 1 file at a time (serial)
   for (let i = 0; i < files.length; i += batchSize) {
     const batch = files.slice(i, i + batchSize);
     
@@ -1997,6 +2046,7 @@ export async function detectDefectsInFiles(files, directoryHandle, onProgress, p
         return result;
       } catch (error) {
         serverLog?.error(`  检测文件 ${file.name} 失败:`, error);
+        recordDetectionFailure(file.name, `文件检测失败: ${error?.message || error}`);
         return []; // Return empty result, continue processing other files
       }
     });
@@ -2025,10 +2075,25 @@ export async function detectDefectsInFiles(files, directoryHandle, onProgress, p
         }
       } else {
         serverLog?.error(`批次中某个文件检测失败:`, result.reason);
+        recordDetectionFailure('unknown', `文件检测 rejected: ${result.reason?.message || result.reason}`);
       }
     }
-    
+
     serverLog?.info(`已完成 ${Math.min(i + batchSize, files.length)}/${files.length} 个文件的检测`);
+  }
+
+  // 汇总失败清单（文件级 catch + 大文件块级失败都会进 detectionFailures）：
+  // 非空时缺陷数不完整，必须醒目提示，杜绝"失败被吞当 0 缺陷"的空报告事故。
+  report.failures = consumeDetectionFailures();
+  if (report.failures.length > 0) {
+    const summary = report.failures.map(f => `[${f.scope}] ${f.message}`).join('\n  ');
+    serverLog?.error(
+      `⚠️ 检测存在 ${report.failures.length} 处失败，缺陷数不完整！失败清单:\n  ${summary}`
+    );
+    console.warn(
+      `[CodeDetection] ⚠️ ${report.failures.length} 处检测失败（缺陷数不完整）:\n`,
+      report.failures
+    );
   }
 
   serverLog?.info(`检测完成，共发现 ${report.defectsFound} 个缺陷`);
@@ -2096,6 +2161,9 @@ export async function detectDefectsByGroups(groups, rootFiles, directoryHandle, 
     
     // Group complete - send to server
     serverLog?.info(`  ✓ 分组 ${group.name} 检测完成，发现 ${report.defectsFound} 个缺陷`);
+    if (report.failures?.length) {
+      serverLog?.error(`  ⚠️ 分组 ${group.name} 存在 ${report.failures.length} 处检测失败，缺陷数不完整！`);
+    }
     
     // Immediately save and download current group report
     await saveAndDownloadGroupReport(groupReport, directoryHandle, reportGenerationService);
@@ -2139,6 +2207,9 @@ export async function detectDefectsByGroups(groups, rootFiles, directoryHandle, 
     
     // Group complete - send to server
     serverLog?.info(`  ✓ 根目录检测完成，发现 ${rootReport.defectsFound} 个缺陷`);
+    if (rootReport.failures?.length) {
+      serverLog?.error(`  ⚠️ 根目录存在 ${rootReport.failures.length} 处检测失败，缺陷数不完整！`);
+    }
     
     // Immediately save and download root directory report
     await saveAndDownloadGroupReport(groupReport, directoryHandle, reportGenerationService);

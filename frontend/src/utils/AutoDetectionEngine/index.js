@@ -112,6 +112,9 @@ class AutoDetectionEngine {
       // Initialize code review service with AI adapter and logging service
       initializeServices(aiAdapter, this.logging);
 
+      // 保存适配器引用，供运行时模型切换（模型选择功能）使用
+      this.aiAdapter = aiAdapter;
+
       // Log AI mode information
       const modeInfo = getAIModeInfo();
       if (this.logging && typeof this.logging.info === 'function') {
@@ -123,6 +126,27 @@ class AutoDetectionEngine {
       }
       throw error;
     }
+  }
+
+  /**
+   * Apply a runtime model override (code detection model selection feature).
+   *
+   * 引擎已初始化时转发给 DualModeAIAdapter.applyModelOverride 热切换；
+   * 未初始化返回 false，调用方应退回 setRuntimeAIConfigOverride（后续
+   * initializeAIService 构造适配器时自然生效）。
+   *
+   * @param {{ model: string|null, url?: string|null, numCtx?: number }|null} override
+   * @returns {boolean} 是否由本引擎直接生效
+   */
+  applyModelOverride(override) {
+    if (
+      this.aiAdapter &&
+      typeof this.aiAdapter.applyModelOverride === "function"
+    ) {
+      this.aiAdapter.applyModelOverride(override);
+      return true;
+    }
+    return false;
   }
 
   /**
