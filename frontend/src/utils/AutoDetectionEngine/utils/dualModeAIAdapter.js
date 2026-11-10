@@ -58,7 +58,12 @@ export class DirectAIAdapter {
    * @returns {{ useProxy: boolean, apiEndpoint: string, fullUrl: string, requestPayload: Object }}
    */
   _buildRequestConfig(requestBody) {
-    const useProxy = window.location.protocol === 'https:' && this.url.startsWith('http://');
+    // https 页面 + http AI 地址 → 走代理（mixed content 规避）
+    // 本地 dev（vite，http://localhost）→ 一律走代理：浏览器直连会缺 VITE_DIRECT_AI_API_KEY
+    // （401 秒回→空报告）、撞 ollama CORS、或拿到容器 DNS 回退地址（ollama:11434 不可达）
+    const useProxy =
+      import.meta.env.DEV ||
+      (window.location.protocol === 'https:' && this.url.startsWith('http://'));
     const apiEndpoint = this._getApiEndpoint();
     const fullUrl = useProxy
       ? '/api/direct-ai-proxy'
@@ -227,7 +232,10 @@ export class DirectAIAdapter {
     try {
       // When using proxy, force stream:true to keep nginx alive (prevents 504 timeout).
       // When direct HTTP (no proxy), use stream:false for simple JSON response.
-      const useProxy = window.location.protocol === 'https:' && this.url.startsWith('http://');
+      // 本地 dev 一律走代理（与 _buildRequestConfig 一致），理由见该函数注释。
+      const useProxy =
+        import.meta.env.DEV ||
+        (window.location.protocol === 'https:' && this.url.startsWith('http://'));
       const useStreaming = useProxy;
 
       const requestBody = {
@@ -346,7 +354,6 @@ export class DirectAIAdapter {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        if (controller?.resetIdle) controller.resetIdle();   // 收到任意数据即视为活动
 
         touch?.();
         buffer += decoder.decode(value, { stream: true });
@@ -377,7 +384,6 @@ export class DirectAIAdapter {
       }
     } finally {
       reader.releaseLock();
-      if (controller?.clear) controller.clear();
     }
 
     return { fullContent, tokenUsage, chunkCount };
@@ -555,7 +561,6 @@ export class DirectAIAdapter {
         }
       } finally {
         reader.releaseLock();
-        if (controller?.clear) controller.clear();
         console.log('🔓 Reader lock released');
       }
     } catch (error) {
