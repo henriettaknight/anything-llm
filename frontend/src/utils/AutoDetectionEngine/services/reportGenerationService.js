@@ -434,9 +434,10 @@ class ReportGenerationServiceImpl {
     const SEP = '\t';
     
     // CSV headers (according to 提示词.md table format)
+    // 复检列只追加在既有列之后，不改变既有列顺序（report-export-standards：列头稳定）
     const headers = [
       'No',
-      'Category', 
+      'Category',
       'File',
       'Function/Symbol',
       'Snippet',
@@ -446,7 +447,10 @@ class ReportGenerationServiceImpl {
       'SuggestedFix',
       'Confidence',
       'RiskLevel',
-      '机制校验'
+      '机制校验',
+      'RecheckVerdict',
+      'RecheckReason',
+      'CorrectedRiskLevel'
     ];
     
     // "sep=\t" is an Excel-specific directive that tells Excel to use Tab as the
@@ -544,7 +548,11 @@ class ReportGenerationServiceImpl {
             this.escapeTSV(defectRecommendation),
             this.escapeTSV(confidence),
             this.escapeTSV(defect.riskLevel || ''),
-            this.escapeTSV(defect.mechanismNote || '')
+            this.escapeTSV(defect.mechanismNote || ''),
+            // 复检裁决列（未复检条目留空，向后兼容旧报告）
+            this.escapeTSV(defect.recheck?.verdict || ''),
+            this.escapeTSV(defect.recheck?.reason || ''),
+            this.escapeTSV(defect.recheck?.correctedRiskLevel || '')
           ];
           
           // Final safety check: ensure no objects in the row
@@ -637,7 +645,8 @@ class ReportGenerationServiceImpl {
               howToTrigger: defect.howToTrigger, // 保留原始howToTrigger
               recommendation: defect.recommendation,
               riskLevel: defect.riskLevel || '', // 风险等级（P0/P1/P2/P3/Info）
-              mechanismNote: defect.mechanismNote || '' // 机制校验标记（COMPILE 兜底/事实库降级等）
+              mechanismNote: defect.mechanismNote || '', // 机制校验标记（COMPILE 兜底/事实库降级等）
+              recheck: defect.recheck || null // 复检裁决（confirmed/partial/false_positive/insufficient_evidence）
             });
           }
         });
@@ -830,6 +839,152 @@ class ReportGenerationServiceImpl {
   }
 
   /**
+   * 生成独立复检报告（方案 §3.8.1）——净化版，只收录值得人工跟进的条目。
+   *
+   * - 收录范围：verdict ∈ { confirmed, partial }；false_positive / insufficient_evidence
+   *   不收录（仍保留在主报告中，可切回全量视图查看裁决理由）；
+   * - partial 条目采用修正值（riskLevel 优先 correctedRiskLevel、描述优先 correctedDescription），
+   *   同时保留 OriginalRiskLevel / OriginalRisk 对照列；confirmed 沿用初检值；
+   * - Sheet1「复检汇总」：初检总数、裁决分布、本报告收录数；
+   * - 返回 { blob, fileName, includedCount }；无复检结论时返回 null（调用方跳过）。
+   *
+   * @param {Object} unifiedReport 统一报告（含 defects[].recheck 与 summary.recheck）
+   * @returns {{ blob: Blob, fileName: string, includedCount: number } | null}
+   */
+  generateRecheckReport(unifiedReport) {
+    const summary = unifiedReport?.summary?.recheck;
+    if (!summary || !summary.checked) return null;
+
+    const defects = unifiedReport.defects || [];
+    const VERDICT_ZH = {
+      confirmed: '确认',
+      partial: '部分成立',
+      false_positive: '误报',
+      insufficient_evidence: '证据不足',
+    };
+
+    // ---- 收录条目（confirmed + partial）----
+    const included = [];
+    for (const d of defects) {
+      const verdict = d.recheck?.verdict;
+      if (verdict !== 'confirmed' && verdict !== 'partial') continue;
+      const isPartial = verdict === 'partial';
+      included.push({
+        defect: d,
+        verdict,
+        isPartial,
+        // partial 修正值优先，confirmed 沿用初检值
+        effectiveRiskLevel: isPartial ? (d.recheck.correctedRiskLevel || d.riskLevel || '') : (d.riskLevel || ''),
+        effectiveRisk: isPartial && d.recheck.correctedDescription ? d.recheck.correctedDescription : (d.risk || ''),
+      });
+    }
+
+    const wb = XLSX.utils.book_new();
+
+    // ---- Sheet1 复检汇总（报告头部，让接收方不用打开主报告也知道被过滤了多少）----
+    const s = summary;
+    // 复检耗时（旧报告 summary.recheck 无 startedAt 时留空）
+    let recheckDurationText = '';
+    if (s.startedAt && s.finishedAt) {
+      const ms = new Date(s.finishedAt) - new Date(s.startedAt);
+      if (Number.isFinite(ms) && ms >= 0) {
+        recheckDurationText = ms >= 60000
+          ? `${Math.floor(ms / 60000)} 分 ${Math.round((ms % 60000) / 1000)} 秒`
+          : `${(ms / 1000).toFixed(1)} 秒`;
+      }
+    }
+    const summaryAoa = [
+      ['复检汇总（AI 裁决 AI）'],
+      [],
+      ['初检缺陷总数', s.total],
+      ['复检裁决数', s.checked],
+      ['复检失败单元数', s.failedUnits],
+      [],
+      ['裁决分布', '数量', '占比'],
+      ['确认 confirmed', s.confirmed, s.total > 0 ? ((s.confirmed / s.total) * 100).toFixed(1) + '%' : '0%'],
+      ['部分成立 partial', s.partial, s.total > 0 ? ((s.partial / s.total) * 100).toFixed(1) + '%' : '0%'],
+      ['误报 false_positive', s.falsePositive, s.total > 0 ? ((s.falsePositive / s.total) * 100).toFixed(1) + '%' : '0%'],
+      ['证据不足 insufficient_evidence', s.insufficientEvidence, s.total > 0 ? ((s.insufficientEvidence / s.total) * 100).toFixed(1) + '%' : '0%'],
+      [],
+      ['本报告收录数（确认+部分成立）', included.length],
+      ['复检模型', s.model || ''],
+      ['复检耗时', recheckDurationText],
+      ['复检完成时间', s.finishedAt || ''],
+      ['复检 token 用量', s.tokenUsage ? `${s.tokenUsage.totalTokens}（prompt ${s.tokenUsage.promptTokens} + completion ${s.tokenUsage.completionTokens}，${s.tokenUsage.calls} 次调用）` : ''],
+    ];
+    const wsSummary = XLSX.utils.aoa_to_sheet(summaryAoa);
+    wsSummary['!cols'] = [{ wch: 32 }, { wch: 14 }, { wch: 10 }];
+    XLSX.utils.book_append_sheet(wb, wsSummary, '复检汇总');
+
+    // ---- Sheet2 明细（confirmed + partial）----
+    // Original* / CorrectedDescription 对照列仅在本报告存在 partial 条目时输出
+    //（此时才有"修正值 vs 初检值"的对照价值；confirmed-only 报告不携带冗余列）
+    const hasPartial = included.some((item) => item.isPartial);
+    const headers = [
+      'No', 'Verdict', 'Category', 'File', 'Function/Symbol',
+      'Snippet', 'Lines', 'RiskLevel', 'Risk(描述)',
+      'HowToTrigger', 'SuggestedFix', 'Confidence',
+      'RecheckReason',
+      ...(hasPartial
+        ? ['OriginalRiskLevel', 'OriginalRisk(原始描述)', 'CorrectedDescription']
+        : []),
+    ];
+    const rows = [headers];
+    included.forEach((item, idx) => {
+      const d = item.defect;
+      rows.push([
+        idx + 1,
+        VERDICT_ZH[item.verdict] || item.verdict,
+        this._xlsxCell(d.category || ''),
+        this._xlsxCell(d.file || ''),
+        this._xlsxCell(d.function || d.functionSymbol || ''),
+        this._xlsxCell(d.snippet || ''),
+        this._xlsxCell(d.lines || ''),
+        this._xlsxCell(normalizeRiskLevel(item.effectiveRiskLevel) || item.effectiveRiskLevel || ''),
+        this._xlsxCell(item.effectiveRisk || ''),
+        this._xlsxCell(d.howToTrigger || ''),
+        this._xlsxCell(d.suggestedFix || ''),
+        this._xlsxCell(d.confidence || ''),
+        this._xlsxCell(d.recheck?.reason || ''),
+        ...(hasPartial
+          ? [
+              this._xlsxCell(d.riskLevel || ''),
+              this._xlsxCell(d.risk || ''),
+              item.isPartial
+                ? this._xlsxCell(d.recheck?.correctedDescription || '')
+                : this._xlsxCell('（确认无误报，无修正）'),
+            ]
+          : []),
+      ]);
+    });
+    const wsDetail = XLSX.utils.aoa_to_sheet(rows);
+    wsDetail['!cols'] = [
+      { wch: 5 }, { wch: 10 }, { wch: 10 }, { wch: 35 }, { wch: 30 },
+      { wch: 50 }, { wch: 15 }, { wch: 10 }, { wch: 45 },
+      { wch: 30 }, { wch: 40 }, { wch: 10 },
+      { wch: 55 },
+      ...(hasPartial ? [{ wch: 16 }, { wch: 45 }, { wch: 45 }] : []),
+    ];
+    XLSX.utils.book_append_sheet(wb, wsDetail, '确认与部分成立');
+
+    const wbBuf = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
+    const blob = new Blob([wbBuf], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    });
+    const ts = unifiedReport.timestamp
+      ? new Date(unifiedReport.timestamp).toISOString().replace(/[:.]/g, '-').replace('T', '_').substring(0, 19)
+      : new Date().toISOString().replace(/[:.]/g, '-').replace('T', '_').substring(0, 19);
+    const fileName = `recheck_report_${ts}.xlsx`;
+
+    // 导出对账日志（report-export-standards：导出前后链路可对账）
+    console.log(
+      `🔗 [DEFECT_PIPELINE][${unifiedReport.sessionId || 'unknown'}] stage=recheck-report-done total=${s.total} checked=${s.checked} included=${included.length}`
+    );
+
+    return { blob, fileName, includedCount: included.length };
+  }
+
+  /**
    * 按风险等级分桶构造缺陷明细行（每页 No 独立从 1 连续编号）。
    * riskLevel 经 normalizeRiskLevel 归一化（大小写容错、P4→Info、非法值→空），
    * P3 / Info / 未标注 全部归入 P3_INFO 兜底桶，不丢数据。
@@ -842,7 +997,9 @@ class ReportGenerationServiceImpl {
   _buildDefectRowsByLevel(report, locale = 'zh') {
     const headers = [
       'No', 'Category', 'File', 'Function/Symbol',
-      'Snippet', 'Lines', 'Risk', 'HowToTrigger', 'SuggestedFix', 'Confidence', 'RiskLevel'
+      'Snippet', 'Lines', 'Risk', 'HowToTrigger', 'SuggestedFix', 'Confidence', 'RiskLevel',
+      // 复检列只追加在既有列之后（report-export-standards：列头稳定）
+      'RecheckVerdict', 'RecheckReason', 'CorrectedRiskLevel'
     ];
 
     const buckets = { P0: [], P1: [], P2: [], P3_INFO: [] };
@@ -914,7 +1071,11 @@ class ReportGenerationServiceImpl {
           this._xlsxCell(defectHowToTrigger),
           this._xlsxCell(defectRecommendation),
           confidence,
-          lv // RiskLevel：展示归一化结果，与所在页一致
+          lv, // RiskLevel：展示归一化结果，与所在页一致
+          // 复检裁决列（未复检条目留空，向后兼容旧报告）
+          this._xlsxCell(defect.recheck?.verdict || ''),
+          this._xlsxCell(defect.recheck?.reason || ''),
+          this._xlsxCell(defect.recheck?.correctedRiskLevel || '')
         ]);
 
         if (lv) stats[lv]++;
@@ -990,7 +1151,10 @@ class ReportGenerationServiceImpl {
       { wch: 30 },  // HowToTrigger
       { wch: 40 },  // SuggestedFix
       { wch: 10 },  // Confidence
-      { wch: 10 }   // RiskLevel
+      { wch: 10 },  // RiskLevel
+      { wch: 18 },  // RecheckVerdict
+      { wch: 50 },  // RecheckReason
+      { wch: 16 }   // CorrectedRiskLevel
     ];
 
     const { headers, buckets, stats } = this._buildDefectRowsByLevel(report, locale);
@@ -1494,7 +1658,8 @@ class ReportGenerationServiceImpl {
         functionSymbol: defect.function,
         snippet: defect.snippet,
         riskLevel: defect.riskLevel || '', // 风险等级（P0/P1/P2/P3/Info）
-        mechanismNote: defect.mechanismNote || '' // 机制校验标记（COMPILE 兜底/事实库降级等）
+        mechanismNote: defect.mechanismNote || '', // 机制校验标记（COMPILE 兜底/事实库降级等）
+        recheck: defect.recheck || null // 复检裁决（AI 裁决 AI；未复检的条目无此字段）
       });
     });
     

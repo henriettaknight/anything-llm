@@ -72,6 +72,8 @@ export default function SessionManagementPanel({ onResumeSession, onDeleteSessio
         return "text-blue-600 bg-blue-50 border-blue-200";
       case SessionStatus.PAUSED:
         return "text-yellow-600 bg-yellow-50 border-yellow-200";
+      case SessionStatus.RECHECKING:
+        return "text-cyan-600 bg-cyan-50 border-cyan-200";
       case SessionStatus.INTERRUPTED:
         return "text-orange-600 bg-orange-50 border-orange-200";
       case SessionStatus.FAILED:
@@ -87,6 +89,9 @@ export default function SessionManagementPanel({ onResumeSession, onDeleteSessio
         return t("autodetection.session.statusRunning", "运行中");
       case SessionStatus.PAUSED:
         return t("autodetection.session.statusPaused", "已暂停");
+      case SessionStatus.RECHECKING:
+        // 刷新后落回"检测已完成、复检未完成"的可理解状态（复检中断不做恢复，方案 §8-1）
+        return t("autodetection.session.statusRechecking", "检测完成（复检未完成）");
       case SessionStatus.INTERRUPTED:
         return t("autodetection.session.statusInterrupted", "已中断");
       case SessionStatus.FAILED:

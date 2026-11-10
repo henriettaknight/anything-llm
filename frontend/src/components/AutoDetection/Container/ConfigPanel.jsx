@@ -10,6 +10,7 @@ export default function ConfigPanel({ config, onSave, isSaving, onOutputConfigCh
     detectionTime: config?.detectionTime || "",
     projectType: config?.projectType || "", // 空字符串表示未选择
     projectConventions: config?.projectConventions || "", // 项目约定（误报治理第 2 层）
+    enableAutoRecheck: config?.enableAutoRecheck !== false, // 自动复检默认开启
   });
   const [errors, setErrors] = useState({});
   const [successMessage, setSuccessMessage] = useState("");
@@ -54,6 +55,7 @@ export default function ConfigPanel({ config, onSave, isSaving, onOutputConfigCh
         detectionTime: config.detectionTime || "",
         projectType: config.projectType || "",
         projectConventions: config.projectConventions || "",
+        enableAutoRecheck: config.enableAutoRecheck !== false,
       });
     }
   }, [config]);
@@ -238,6 +240,7 @@ export default function ConfigPanel({ config, onSave, isSaving, onOutputConfigCh
       detectionTime: formData.detectionTime,
       projectType: formData.projectType,
       projectConventions: formData.projectConventions || "",
+      enableAutoRecheck: formData.enableAutoRecheck !== false,
       enabled: true,
       fileTypes: ['ts', 'ts_famegame'].includes(formData.projectType)
         ? ['.ts', '.tsx', '.js', '.jsx']
@@ -503,6 +506,30 @@ export default function ConfigPanel({ config, onSave, isSaving, onOutputConfigCh
             {t(
               "autodetection.config.projectConventionsHint",
               "项目方声明的非空/安全约定（nonnullConventions / castSafety / callerGuarantees），将注入检测 prompt 以抑制对应误报"
+            )}
+          </p>
+        </div>
+
+        {/* Auto Recheck Toggle (AI 裁决 AI：检测完成后自动跟一轮复检) */}
+        <div>
+          <label className="flex items-center gap-2 text-sm font-medium text-theme-text-primary cursor-pointer">
+            <input
+              type="checkbox"
+              checked={formData.enableAutoRecheck}
+              onChange={(e) =>
+                setFormData((prev) => ({ ...prev, enableAutoRecheck: e.target.checked }))
+              }
+              disabled={isSaving}
+              className="accent-theme-accent-primary w-4 h-4"
+            />
+            <span>
+              {t("autodetection.config.enableAutoRecheck", "检测完成后自动复检（AI 裁决 AI）")}
+            </span>
+          </label>
+          <p className="mt-1 text-xs text-theme-text-secondary">
+            {t(
+              "autodetection.config.enableAutoRecheckHint",
+              "复检由同一模型扮演复核者，对初检缺陷逐条裁决（确认/部分成立/误报/证据不足），结果回填报告并生成独立复检报告"
             )}
           </p>
         </div>

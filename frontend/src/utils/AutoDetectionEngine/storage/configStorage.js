@@ -29,6 +29,7 @@ const DEFAULT_CONFIG = {
   retryAttempts: 3,
   aiProvider: null,
   notificationEnabled: true,
+  enableAutoRecheck: true, // 检测完成后自动跟一轮复检（AI 裁决 AI）
   createdAt: null,
   updatedAt: null
 };
@@ -210,6 +211,11 @@ class ConfigStorage {
    */
   static migrate(config) {
     const version = config.version || '0.0.0';
+
+    // Backfill fields introduced later (before version check: same-version old configs also need backfill)
+    if (config.enableAutoRecheck === undefined) {
+      config.enableAutoRecheck = true;
+    }
     
     // No migrations needed yet, but structure is in place
     if (version === CONFIG_VERSION) {

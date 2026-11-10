@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { detectUserLanguage, needsTranslation } from "@/utils/AutoDetectionEngine/utils/languageDetector";
+import DefectListView from "./DefectListView";
 
 export default function ReportPanel({ reports, onDownload, onDelete, embedded = false }) {
   const { t, i18n } = useTranslation();
@@ -8,6 +9,7 @@ export default function ReportPanel({ reports, onDownload, onDelete, embedded = 
   const [isDeleting, setIsDeleting] = useState({});
   const [deleteConfirm, setDeleteConfirm] = useState(null);
   const [deleteAllConfirm, setDeleteAllConfirm] = useState(false);
+  const [expandedDetail, setExpandedDetail] = useState({}); // reportId -> bool（查看明细）
 
   // Get current language and translation status
   const currentLang = detectUserLanguage();
@@ -101,15 +103,40 @@ export default function ReportPanel({ reports, onDownload, onDelete, embedded = 
                       {formatZipFileName(report.createdAt || report.timestamp)}
                     </p>
                   </div>
-                  
-                  {/* Date only */}
+
+                  {/* Date + defects count */}
                   <p className="text-xs text-theme-text-secondary">
                     {formatDate(report.createdAt || report.timestamp)}
+                    {report.defectsFound != null && (
+                      <span className="ml-2">
+                        · {t("autodetection.reports.defectsCount", "缺陷")} {formatNumber(report.defectsFound)}
+                      </span>
+                    )}
+                    {report.summary?.recheck && (
+                      <span className="ml-2 text-cyan-600">
+                        · {t("autodetection.reports.rechecked", "已复检")}
+                      </span>
+                    )}
                   </p>
                 </div>
 
                 {/* Action Buttons */}
                 <div className="flex gap-2 flex-shrink-0">
+                  {report.defects?.length > 0 && (
+                    <button
+                      onClick={() =>
+                        setExpandedDetail((prev) => ({ ...prev, [report.id]: !prev[report.id] }))
+                      }
+                      disabled={isDeleting[report.id]}
+                      className="px-3 py-1 bg-theme-bg-primary text-theme-text-primary text-sm rounded hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed transition-opacity whitespace-nowrap border border-theme-sidebar-border"
+                      title={t("autodetection.reports.viewDetails", "查看缺陷明细与复检裁决")}
+                    >
+                      {expandedDetail[report.id]
+                        ? t("autodetection.reports.hideDetails", "收起明细")
+                        : t("autodetection.reports.viewDetails", "查看明细")}
+                    </button>
+                  )}
+
                   <button
                     onClick={() => handleDownload(report.id)}
                     disabled={isDownloading[report.id] || isDeleting[report.id]}
@@ -133,6 +160,14 @@ export default function ReportPanel({ reports, onDownload, onDelete, embedded = 
                   </button>
                 </div>
               </div>
+
+              {/* 缺陷明细（含复检裁决徽标/过滤器/partial 修正展示） */}
+              {expandedDetail[report.id] && report.defects?.length > 0 && (
+                <DefectListView
+                  defects={report.defects}
+                  recheckSummary={report.summary?.recheck || null}
+                />
+              )}
 
               {/* Delete Confirmation */}
               {deleteConfirm === report.id && (

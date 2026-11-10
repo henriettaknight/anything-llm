@@ -77,9 +77,9 @@ export default function AutoDetectionContainer() {
     };
   }, []);
 
-  // Poll for status updates when detection is running
+  // Poll for status updates when detection is running or rechecking
   useEffect(() => {
-    if (status.status === "running") {
+    if (status.status === "running" || status.status === "rechecking") {
       const interval = setInterval(() => {
         loadStatus();
       }, 5000); // Poll every 5 seconds
@@ -148,6 +148,7 @@ export default function AutoDetectionContainer() {
         projectType: config.projectType || "",
         projectConventions: config.projectConventions || "",
         enabled: config.enabled || false,
+        enableAutoRecheck: config.enableAutoRecheck !== false, // 自动复检默认开启
       });
     } catch (error) {
       console.error("Failed to load config:", error);
@@ -291,6 +292,7 @@ export default function AutoDetectionContainer() {
         projectType: newConfig.projectType || "",
         projectConventions: newConfig.projectConventions || "",
         enabled: newConfig.enabled || false,
+        enableAutoRecheck: newConfig.enableAutoRecheck !== false, // 自动复检开关必须透传，否则保存即丢失
         fileTypes: newConfig.fileTypes || (['ts', 'ts_famegame'].includes(newConfig.projectType) ? ['.ts', '.tsx', '.js', '.jsx'] : ['.h', '.cpp', '.c', '.hpp', '.cc']),
         excludePatterns: newConfig.excludePatterns || [
           '**/node_modules/**',

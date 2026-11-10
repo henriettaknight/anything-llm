@@ -61,6 +61,14 @@ export default function StatusPanel({ status, onStart, onStop }) {
           borderColor: "border-blue-200",
           dotColor: "bg-blue-600",
         };
+      case "rechecking":
+        return {
+          label: t("autodetection.status.rechecking", "复检中 (Rechecking)"),
+          color: "text-cyan-600",
+          bgColor: "bg-cyan-50",
+          borderColor: "border-cyan-200",
+          dotColor: "bg-cyan-600",
+        };
       case "waiting":
         return {
           label: t("autodetection.status.waiting", "Waiting"),
@@ -164,6 +172,38 @@ export default function StatusPanel({ status, onStart, onStop }) {
           </div>
         )}
 
+        {/* Recheck Progress (AI 裁决 AI：复检中 N/M 单元) */}
+        {status.status === "rechecking" && (
+          <div className="bg-theme-bg-primary rounded-lg p-4 border border-theme-sidebar-border">
+            <div className="flex items-center justify-between mb-3">
+              <p className="text-sm font-medium text-theme-text-primary">
+                {t("autodetection.status.recheckProgress", "复检进度")}
+              </p>
+              <p className="text-sm font-semibold text-theme-text-primary">
+                {t("autodetection.status.recheckUnits", "单元")}: {status.recheckProgress?.done || 0}/{status.recheckProgress?.total || 0}
+              </p>
+            </div>
+            <div className="w-full bg-gray-200 dark:bg-gray-700 rounded-full h-3 overflow-hidden">
+              <div
+                className="bg-cyan-600 dark:bg-cyan-500 h-3 rounded-full transition-all duration-300"
+                style={{
+                  width: `${
+                    status.recheckProgress?.total > 0
+                      ? Math.round((status.recheckProgress.done / status.recheckProgress.total) * 100)
+                      : 0
+                  }%`,
+                }}
+              ></div>
+            </div>
+            <p className="mt-2 text-xs text-theme-text-secondary">
+              {t(
+                "autodetection.status.recheckHint",
+                "检测已完成，正在对初检缺陷逐条裁决（确认/部分成立/误报/证据不足）"
+              )}
+            </p>
+          </div>
+        )}
+
         {/* Countdown Timer */}
         {(status.status === "idle" || status.status === "waiting") && countdownDisplay && (
           <div className="bg-theme-bg-primary rounded-lg p-4 border border-theme-sidebar-border">
@@ -190,7 +230,7 @@ export default function StatusPanel({ status, onStart, onStop }) {
 
         {/* Action Buttons */}
         <div className="flex gap-3">
-          {status.status !== "running" && status.status !== "waiting" ? (
+          {status.status !== "running" && status.status !== "waiting" && status.status !== "rechecking" ? (
             <button
               onClick={handleStart}
               disabled={isStarting}

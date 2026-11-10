@@ -17,6 +17,7 @@ const SESSION_EXPIRY_HOURS = 24; // Hours before incomplete session is considere
 export const SessionStatus = {
   RUNNING: 'running',
   PAUSED: 'paused',
+  RECHECKING: 'rechecking',
   COMPLETED: 'completed',
   FAILED: 'failed',
   CANCELLED: 'cancelled',

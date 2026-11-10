@@ -301,6 +301,50 @@ class TaskSchedulerImpl {
         
         console.log(`检测完成，生成 ${reports.length} 份报告`);
         console.log('所有报告已保存和下载');
+
+        // ===== 自动复检（AI 裁决 AI）——定时链路 B =====
+        // 与链路 A（orchestrator）行为一致：串行裁决、失败不阻断；本链路无页面上下文，
+        // onProgress 不传（仅落盘），复检完成后重新保存/下载含 verdict 的报告。
+        try {
+          const { ConfigStorage } = await import('../storage/configStorage.js');
+          const fullConfig = typeof ConfigStorage?.load === 'function' ? ConfigStorage.load() : null;
+          if (fullConfig?.enableAutoRecheck !== false) {
+            const { runAutoRecheck } = await import('./recheckService.js');
+            const { reportGenerationService } = await import('./reportGenerationService.js');
+            const { saveAndDownloadGroupReport } = await import('./codeDetectionService.js');
+
+            for (const report of reports) {
+              if (!report?.defects?.length) continue; // 0 缺陷空报告跳过
+              try {
+                console.log(`🔁 [定时链路] 开始复检分组 ${report.groupName}：${report.defects.length} 条缺陷`);
+                const summary = await runAutoRecheck(report, {
+                  directoryHandle: this.directoryHandle
+                });
+                console.log(
+                  `🔁 [定时链路] 分组 ${report.groupName} 复检完成：裁决 ${summary.checked}/${summary.total}` +
+                  `（确认 ${summary.confirmed} / 部分 ${summary.partial} / 误报 ${summary.falsePositive} / 证据不足 ${summary.insufficientEvidence}）`
+                );
+                // 复检结果已回填 report.defects[].recheck：重新转换保存（xlsx/CSV 列含 recheck 裁决）
+                await saveAndDownloadGroupReport(report, this.directoryHandle, reportGenerationService);
+              } catch (recheckError) {
+                // 单组复检失败：显式记录后继续下一组，不阻断
+                console.error(`❌ [定时链路] 分组 ${report.groupName} 复检失败（报告不受影响，仅无 recheck 结论）:`, recheckError);
+                if (!report.failures) report.failures = [];
+                report.failures.push({
+                  scope: 'recheck',
+                  message: `复检失败: ${recheckError?.message || recheckError}`,
+                  at: new Date().toISOString(),
+                });
+              }
+            }
+          } else {
+            console.log('🔁 自动复检已被配置关闭（enableAutoRecheck=false），跳过');
+          }
+        } catch (recheckInitError) {
+          // 复检整体初始化失败：不阻断检测完成流程
+          console.error('❌ [定时链路] 自动复检初始化失败（检测报告不受影响）:', recheckInitError);
+        }
+
         detectionCompleted = true;
         
       } catch (detectionError) {

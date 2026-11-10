@@ -107,6 +107,8 @@ const AutoDetectionAPI = {
         directory: report.groupPath,
         groupPath: report.groupPath,  // ✅ 添加 groupPath
         createdAt: report.createdAt,  // ✅ 添加 createdAt
+        defects: report.defects || [], // ✅ 缺陷明细（含 recheck 裁决），供报告区查看明细
+        summary: report.summary || null, // ✅ 含 recheck 裁决汇总
       }));
 
       return {

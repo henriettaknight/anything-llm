@@ -74,9 +74,31 @@
  */
 
 /**
+ * @typedef {Object} RecheckVerdict
+ * @property {'confirmed'|'partial'|'false_positive'|'insufficient_evidence'} verdict - Adjudication result
+ * @property {string} reason - Adjudication reason, must cite concrete code evidence
+ * @property {string} [correctedRiskLevel] - Corrected risk level (P0/P1/P2/P3/Info), confirmed/partial only
+ * @property {string} [correctedDescription] - Corrected defect description, partial only
+ * @property {string} checkedAt - ISO timestamp of the adjudication
+ * @property {string} model - Model identifier used for the recheck
+ */
+
+/**
+ * @typedef {Object} RecheckSummary
+ * @property {number} total - Total defects eligible for recheck
+ * @property {number} checked - Defects that received a verdict
+ * @property {number} failed - Recheck units that failed (defects left unadjudicated)
+ * @property {number} confirmed - Count of confirmed verdicts
+ * @property {number} partial - Count of partially-true verdicts
+ * @property {number} falsePositive - Count of false positives
+ * @property {number} insufficientEvidence - Count of insufficient-evidence verdicts
+ * @property {Object} [tokenUsage] - Recheck-only token usage (not merged into initial detection stats)
+ */
+
+/**
  * @typedef {Object} DetectionSession
  * @property {string} id - Session unique identifier
- * @property {string} status - Session status (running, paused, completed, failed)
+ * @property {string} status - Session status (running, paused, rechecking, completed, failed)
  * @property {Object} progress - Current progress state
  * @property {DetectionConfig} config - Configuration snapshot
  * @property {Date} startedAt - Session start timestamp

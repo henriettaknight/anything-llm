@@ -13,6 +13,7 @@ import tokenStatisticsService from './tokenStatisticsService.js';
 import zipPackageService from './zipPackageService.js';
 import outputWriterService from './outputWriterService.js';
 import reportGenerationService from './reportGenerationService.js';
+import recheckService from './recheckService.js';
 import { serverLog } from './serverLogService.js';
 
 /**
@@ -39,6 +40,7 @@ class DetectionOrchestratorImpl {
     this.batchProcessor = null;
     this.progressCallbacks = [];
     this.statusCallbacks = [];
+    this.recheckAbortController = null; // 复检阶段的取消控制器（与检测同信号取消）
     this._isCancelled = false;  // 使用私有变量
     
     // 🔍 调试：使用 getter/setter 监控 isCancelled 的变化
@@ -342,6 +344,86 @@ class DetectionOrchestratorImpl {
         .replace('T', '_')
         .substring(0, 19);
 
+      // 🔁 构建统一报告（提前到 ZIP 打包之前：复检裁决回填其中后，
+      // ZIP 内 xlsx 与报告区 localStorage 拿到的都是带 verdict 的版本）
+      const allDefectsUnified = [];
+      const allFileResults = [];
+      let totalFilesScanned = 0;
+      for (const result of allResults) {
+        const batchResults = (result.batches || []).flatMap(batch => batch.results || []);
+        totalFilesScanned += batchResults.length;
+        batchResults.forEach(r => {
+          if (r.defects && r.defects.length > 0) {
+            // 🔧 B: 统一报告聚合并兜底去重，根除跨分组/根目录重复
+            allDefectsUnified.push(...deduplicateDefects(r.defects));
+          }
+          allFileResults.push({
+            file: r.filePath || r.file?.path,
+            filePath: r.filePath || r.file?.path,
+            defects: r.defects || []
+          });
+        });
+      }
+      const unifiedReport = {
+        groupName: 'all',  // 使用 'all' 表示这是所有分组的统一报告
+        groupPath: '.',
+        filesScanned: totalFilesScanned,
+        defectsFound: allDefectsUnified.length,
+        batches: allResults.flatMap(r => r.batches || []),
+        groups: allResults,  // 保留按分组的原始结构，供报告区下载复用（与自动下载路径一致）
+        sessionId: this.currentSession.id,
+        timestamp: now.getTime(),
+        createdAt: now.toISOString(),
+        status: 'completed',
+        defects: allDefectsUnified,
+        results: allFileResults,
+        tokenStats: tokenStats
+      };
+
+      // ===== 自动复检（AI 裁决 AI）：检测完成后对初检缺陷逐条裁决 =====
+      // 增强层：任何失败都不阻断检测结果产出，异常降级为"报告无 recheck 字段"；
+      // 0 缺陷空报告跳过（无需裁决）；用户取消（isCancelled）跳过。
+      const enableAutoRecheck = config.enableAutoRecheck !== false; // 默认开启
+      if (enableAutoRecheck && unifiedReport.defects.length > 0 && !this.isCancelled) {
+        try {
+          SessionStorage.updateStatus(this.currentSession.id, SessionStatus.RECHECKING);
+          this.currentSession = SessionStorage.load(this.currentSession.id);
+          this.notifyStatusChange(SessionStatus.RECHECKING);
+          console.log(`🔁 开始自动复检：${unifiedReport.defects.length} 条缺陷`);
+
+          this.recheckAbortController = new AbortController();
+          const recheckSummary = await recheckService.runAutoRecheck(unifiedReport, {
+            directoryHandle,
+            signal: this.recheckAbortController.signal,
+            onProgress: (done, total, unitId) => {
+              // 复检进度挂到会话内存对象上（不落 SessionStorage，避免高频写盘）
+              this.currentSession.recheckProgress = { done, total, unitId };
+              this.notifyProgress();
+            },
+          });
+          unifiedReport.recheckSummary = recheckSummary;
+          this.currentSession.recheckProgress = null;
+          console.log(`🔁 复检结束：${recheckSummary.cancelled ? '已取消，' : ''}裁决 ${recheckSummary.checked}/${recheckSummary.total}，失败单元 ${recheckSummary.failedUnits}`);
+        } catch (recheckError) {
+          // 复检整体失败：显式记录进报告 failures，不阻断后续 ZIP/报告产出
+          console.error('❌ 自动复检失败（检测报告不受影响，仅无 recheck 结论）:', recheckError);
+          if (!unifiedReport.failures) unifiedReport.failures = [];
+          unifiedReport.failures.push({
+            scope: 'recheck',
+            message: `复检整体失败: ${recheckError?.message || recheckError}`,
+            at: new Date().toISOString(),
+          });
+          this.currentSession.recheckProgress = null;
+        } finally {
+          this.recheckAbortController = null;
+          // 恢复完成态（用户在复检期间取消则保持 CANCELLED，由 cancelDetection 已写入）
+          if (!this.isCancelled) {
+            SessionStorage.updateStatus(this.currentSession.id, SessionStatus.COMPLETED);
+            this.currentSession = SessionStorage.load(this.currentSession.id);
+          }
+        }
+      }
+
       // 收集各分组报告并整包 ZIP 自动下载（不再仅限 streamPerUnit=false）。
       // 流式模式下同样在检测完成时自动下载整包 ZIP；运行文件夹的逐组文件照常写入，
       // 报告区（localStorage）照常保存，用户仍可随时去报告区手动下载。
@@ -410,51 +492,33 @@ class DetectionOrchestratorImpl {
       });
       
       console.log('✅ ZIP package generated and downloaded successfully');
+
+      // 🔁 独立复检报告（仅收录 confirmed + partial 的净化版，方案 §3.8.1）
+      // 写入 run 文件夹；收录数 > 0 时触发浏览器自动下载（复检报告是本轮最终交付物）
+      if (unifiedReport.summary?.recheck && typeof reportGenerationService.generateRecheckReport === 'function') {
+        try {
+          const recheckReport = reportGenerationService.generateRecheckReport(unifiedReport);
+          if (recheckReport && recheckReport.blob) {
+            if (runFolder) {
+              await outputWriterService.writeBlobToDir(runFolder, recheckReport.fileName, recheckReport.blob);
+              if (recheckReport.includedCount > 0) {
+                // 已写盘的前提下再触发一次浏览器下载（writeBlobToDir(null, ...) 即 saveAs 下载）
+                await outputWriterService.writeBlobToDir(null, recheckReport.fileName, recheckReport.blob);
+              }
+            } else if (recheckReport.includedCount > 0) {
+              await outputWriterService.writeBlobToDir(null, recheckReport.fileName, recheckReport.blob);
+            }
+            console.log(`🔁 独立复检报告已${runFolder ? '写入运行文件夹' : '下载'}：${recheckReport.fileName}（收录 ${recheckReport.includedCount} 条）`);
+          }
+        } catch (recheckReportError) {
+          console.error('❌ 独立复检报告生成/写盘失败（主报告不受影响）:', recheckReportError);
+        }
+      }
       
       // 🔧 调用 onReportGenerated 回调，保存报告到 localStorage（报告区）
       if (onReportGenerated) {
         console.log('📝 Saving unified report to localStorage...');
-        
-        // 合并所有分组的报告数据
-        const allDefects = [];
-        const allFileResults = [];
-        let totalFilesScanned = 0;
-        
-        for (const result of allResults) {
-          const batchResults = (result.batches || []).flatMap(batch => batch.results || []);
-          totalFilesScanned += batchResults.length;
-          
-          batchResults.forEach(r => {
-            if (r.defects && r.defects.length > 0) {
-              // 🔧 B: 统一报告聚合并兜底去重，根除跨分组/根目录重复
-              allDefects.push(...deduplicateDefects(r.defects));
-            }
-            allFileResults.push({
-              file: r.filePath || r.file?.path,
-              filePath: r.filePath || r.file?.path,
-              defects: r.defects || []
-            });
-          });
-        }
-        
-        // 创建统一的报告对象
-        const unifiedReport = {
-          groupName: 'all',  // 使用 'all' 表示这是所有分组的统一报告
-          groupPath: '.',
-          filesScanned: totalFilesScanned,
-          defectsFound: allDefects.length,
-          batches: allResults.flatMap(r => r.batches || []),
-          groups: allResults,  // 保留按分组的原始结构，供报告区下载复用（与自动下载路径一致）
-          sessionId: this.currentSession.id,
-          timestamp: now.getTime(),
-          createdAt: now.toISOString(),
-          status: 'completed',
-          defects: allDefects,
-          results: allFileResults,
-          tokenStats: tokenStats
-        };
-        
-        // 调用回调保存到 localStorage
+        // 调用回调保存到 localStorage（unifiedReport 已在 ZIP 打包前构建并完成复检回填）
         onReportGenerated(unifiedReport);
         console.log('✅ Unified report saved to localStorage');
       }
@@ -856,6 +920,11 @@ class DetectionOrchestratorImpl {
     this.isCancelled = true;
     console.log('✅ 设置取消标志为 true，检测将在下一个检查点停止');
 
+    // 复检与检测同信号取消：中止正在进行的复检单元（runAutoRecheck 检查 signal 后优雅退出）
+    if (this.recheckAbortController) {
+      try { this.recheckAbortController.abort(); } catch { /* already aborted */ }
+    }
+
     SessionStorage.updateStatus(this.currentSession.id, SessionStatus.CANCELLED);
     this.currentSession = SessionStorage.load(this.currentSession.id);
     this.notifyStatusChange(SessionStatus.CANCELLED);
@@ -1048,11 +1117,14 @@ class DetectionOrchestratorImpl {
       }
 
       // Complete session
+      // 注：恢复路径不产出统一报告（processGroup 未传 onReportGenerated，缺陷数据不聚合），
+      // 因此自动复检不覆盖本路径——复检中断/恢复的后果仅是"报告无 recheck 字段"，
+      // 等价于未复检，不丢检测结果（方案 §8-1 已决：复检中断不做会话恢复）。
       SessionStorage.updateStatus(sessionId, SessionStatus.COMPLETED);
       SessionStorage.updateProgress(sessionId, { percentage: 100 });
       this.currentSession = SessionStorage.load(sessionId);
       this.notifyStatusChange(SessionStatus.COMPLETED);
-      
+
       // Stop resource monitoring
       resourceMonitorService.stopMonitoring();
       

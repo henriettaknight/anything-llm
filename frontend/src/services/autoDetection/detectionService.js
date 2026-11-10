@@ -251,7 +251,17 @@ class DetectionService {
         },
         onStatusChange: (status) => {
           console.log('Status changed to:', status);
-          
+
+          // 复检进行中：检测已完成、复检（AI 裁决 AI）尚未结束
+          if (status === 'rechecking') {
+            console.log('🔁 Recheck in progress, updating UI status');
+            this.updateStatus({
+              status: 'rechecking',
+              error: null
+            });
+            return;
+          }
+
           // 当检测完成时，更新前端状态为 'completed'
           if (status === 'completed') {
             console.log('✅ Detection completed, updating UI status');
@@ -259,7 +269,7 @@ class DetectionService {
               status: 'completed',
               error: null
             });
-            
+
             // 延迟 2 秒后改为 idle，给 UI 时间显示完成状态
             setTimeout(() => {
               console.log('⏱️ Transitioning from completed to idle');
@@ -548,9 +558,20 @@ class DetectionService {
         await this.initialize();
       }
 
+      // 复检进行中时，附加复检进度（N/M 单元，来自 orchestrator 内存会话）
+      let recheckProgress = null;
+      try {
+        const rp = this.engine?.orchestrator?.currentSession?.recheckProgress;
+        if (rp && typeof rp.done === 'number' && typeof rp.total === 'number') {
+          recheckProgress = { done: rp.done, total: rp.total };
+        }
+      } catch { /* ignore */ }
+
       return {
         success: true,
-        status: { ...this.currentStatus }
+        status: recheckProgress
+          ? { ...this.currentStatus, recheckProgress }
+          : { ...this.currentStatus }
       };
     } catch (error) {
       console.error('Error getting status:', error);

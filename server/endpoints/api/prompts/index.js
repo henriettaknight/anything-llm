@@ -21,6 +21,9 @@ function apiPromptsEndpoints(router) {
     cpp:          ['cpp_prompt.md'],
     ts:           ['ts_prompt.md'],
     ts_famegame:  ['ts_prompt.md', 'ts_contexts/famegame.md', 'ts_contexts/_tauri.md'],
+    // 复检（recheck）prompt：中文/英文分开注册（服务端不解析 lang 参数，前端按语言选 type）
+    cpp_review:    ['cpp_review_prompt.md'],
+    cpp_review_en: ['cpp_review_prompt_en.md'],
   };
 
   router.get("/prompts/ue-static-defect", (req, res) => {

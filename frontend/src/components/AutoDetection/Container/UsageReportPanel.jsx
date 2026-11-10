@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import UsageLogsAPI from "@/models/usageLogs";
 import ReportPanel from "./ReportPanel";
@@ -37,6 +37,23 @@ export default function UsageReportPanel({ reports, onDownload, onDelete }) {
 
   const reportsCount = reports?.length || 0;
 
+  // 最近一次复检的 token 用量（独立展示，不并入初检用量——方案 §8-2：成本对用户可见可归因）
+  const latestRecheckUsage = useMemo(() => {
+    for (const r of reports || []) {
+      const u = r?.summary?.recheck?.tokenUsage;
+      if (u && u.totalTokens > 0) {
+        return {
+          tokens: u.totalTokens,
+          prompt: u.promptTokens,
+          completion: u.completionTokens,
+          calls: u.calls,
+          at: r.createdAt || r.timestamp,
+        };
+      }
+    }
+    return null;
+  }, [reports]);
+
   return (
     <div className="bg-theme-bg-secondary rounded-lg border border-theme-sidebar-border p-6">
       {/* Tab 栏 */}
@@ -54,6 +71,23 @@ export default function UsageReportPanel({ reports, onDownload, onDelete }) {
             )}
           </TabButton>
         </div>
+
+        {/* 复检用量独立一行（不并入初检用量） */}
+        {latestRecheckUsage && (
+          <div className="text-xs text-theme-text-secondary flex items-center gap-2">
+            <span className="px-2 py-0.5 rounded-full bg-cyan-50 text-cyan-700 border border-cyan-200">
+              {t("autodetection.usage.recheckUsage", "复检用量")}
+            </span>
+            <span>
+              {latestRecheckUsage.tokens.toLocaleString()} tokens
+              <span className="text-theme-text-secondary">
+                {" "}（prompt {latestRecheckUsage.prompt.toLocaleString()} + completion{" "}
+                {latestRecheckUsage.completion.toLocaleString()}，{latestRecheckUsage.calls}{" "}
+                {t("autodetection.usage.recheckCalls", "次调用")}）
+              </span>
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Tab 内容 */}

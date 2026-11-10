@@ -2273,4 +2273,4 @@ async function saveAndDownloadGroupReport(report, directoryHandle, reportGenerat
 
 
 // Export default
-export default { initializeServices, detectDefectsInFile, detectDefectsInFiles, detectDefectsByGroups };
+export default { initializeServices, detectDefectsInFile, detectDefectsInFiles, detectDefectsByGroups, saveAndDownloadGroupReport };
