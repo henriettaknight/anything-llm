@@ -168,10 +168,39 @@ class DetectionService {
   }
 
   /**
+   * Resume an interrupted detection session (断点续检)
+   * @param {string} sessionId - 会话 ID
+   * @param {Object} [configOverride] - 配置覆盖（目录句柄等仍取本服务持有的 handle）
+   * @returns {Promise<Object>} Result with success status
+   */
+  async resumeSession(sessionId, configOverride = null) {
+    try {
+      if (!sessionId) {
+        return { success: false, error: 'Missing sessionId for resume' };
+      }
+      if (!this.isInitialized) {
+        await this.initialize();
+      }
+      if (this.currentStatus.status === 'running' || this.currentStatus.status === 'rechecking') {
+        return { success: false, error: 'Detection is already running' };
+      }
+      if (!this.directoryHandle) {
+        return { success: false, error: 'Directory handle not available. Please configure a directory first.' };
+      }
+      this.updateStatus({ status: 'running', error: null });
+      return await this.startRealDetection({ resumeSessionId: sessionId, configOverride });
+    } catch (error) {
+      console.error('Failed to resume detection:', error);
+      this.setError(error.message || 'Resume failed');
+      return { success: false, error: error.message };
+    }
+  }
+
+  /**
    * Start real detection using AutoDetectionEngine
    * @private
    */
-  async startRealDetection() {
+  async startRealDetection(opts = {}) {
     try {
       console.log('startRealDetection called, directoryHandle:', this.directoryHandle);
       
@@ -203,8 +232,8 @@ class DetectionService {
 
       console.log('Directory handle is available, starting real detection');
 
-      // Get current config
-      const config = this.currentStatus.config || {
+      // Get current config（断点续检时优先使用调用方覆盖的配置）
+      const config = opts.configOverride || this.currentStatus.config || {
         targetDirectory: '',
         detectionTime: '09:00',
         projectType: 'ue_cpp', // 🔧 修改默认值为 ue_cpp
@@ -222,8 +251,8 @@ class DetectionService {
 
       console.log('Starting real detection with config:', config);
 
-      // Start detection with callbacks
-      const result = await engine.startDetection({
+      // Start detection with callbacks（断点续检：恢复既有会话；否则开新会话）
+      const startOptions = {
         directoryHandle: this.directoryHandle,
         config: config,
         onProgress: (progress) => {
@@ -279,7 +308,10 @@ class DetectionService {
         },
         onReportGenerated: this.onReportGeneratedCallback,  // 传递回调
         onUnitReportGenerated: this.onUnitReportGeneratedCallback  // 逐子模块流式回调
-      });
+      };
+      const result = opts.resumeSessionId
+        ? await engine.resumeFromSession(opts.resumeSessionId, startOptions)
+        : await engine.startDetection(startOptions);
 
       console.log('Detection result:', result);
 

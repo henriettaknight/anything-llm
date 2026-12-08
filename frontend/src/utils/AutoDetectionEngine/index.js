@@ -197,7 +197,9 @@ class AutoDetectionEngine {
         onProgress: options.onProgress,
         onStatusChange: options.onStatusChange,
         onReportGenerated: options.onReportGenerated,
-        resumeFromLast: options.resumeFromLast || false
+        onUnitReportGenerated: options.onUnitReportGenerated,
+        resumeFromLast: options.resumeFromLast || false,
+        _resumeContext: options._resumeContext || null
       });
 
       const duration = stopTimer();

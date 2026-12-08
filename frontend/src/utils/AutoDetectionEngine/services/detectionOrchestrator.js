@@ -15,6 +15,7 @@ import outputWriterService from './outputWriterService.js';
 import reportGenerationService from './reportGenerationService.js';
 import recheckService from './recheckService.js';
 import { serverLog } from './serverLogService.js';
+import resumeStore from '../storage/resumeStore.js';
 
 /**
  * @typedef {Object} DetectionSession
@@ -42,6 +43,7 @@ class DetectionOrchestratorImpl {
     this.statusCallbacks = [];
     this.recheckAbortController = null; // 复检阶段的取消控制器（与检测同信号取消）
     this._isCancelled = false;  // 使用私有变量
+    this._resume = null; // 断点续检检查点状态（会话进行中有效：{ sessionId, fileUnits, chunkUnitsByPath, skipPaths }）
     
     // 🔍 调试：使用 getter/setter 监控 isCancelled 的变化
     Object.defineProperty(this, 'isCancelled', {
@@ -72,7 +74,7 @@ class DetectionOrchestratorImpl {
    */
   async startDetection(options) {
     console.log('🔥 NEW CODE LOADED - startDetection called with force cleanup');
-    const { directoryHandle, config, onProgress, onStatusChange, onReportGenerated, onUnitReportGenerated, resumeFromLast = false } = options;
+    const { directoryHandle, config, onProgress, onStatusChange, onReportGenerated, onUnitReportGenerated, resumeFromLast = false, _resumeContext = null } = options;
 
     // Force cleanup any existing session state
     console.log('🧹 强制清理会话状态');
@@ -133,12 +135,30 @@ class DetectionOrchestratorImpl {
       }
     });
 
+    // 断点续检：内部恢复模式（由 resumeFromSession 构造，接管既有会话与过滤后的工作集）
+    const resumeCtx = _resumeContext;
+
     // Create new session using SessionStorage
-    this.currentSession = SessionStorage.createSession(config);
+    this.currentSession = resumeCtx ? resumeCtx.session : SessionStorage.createSession(config);
 
     // Start token statistics session
     tokenStatisticsService.startSession(this.currentSession.id);
     console.log('📊 Token statistics session started for:', this.currentSession.id);
+
+    // 断点续检：初始化检查点状态（始终开启——页面刷新/关闭中断后可从断点恢复）
+    this._resume = resumeCtx ? resumeCtx.resumeState : {
+      sessionId: this.currentSession.id,
+      fileUnits: new Map(),
+      chunkUnitsByPath: new Map(),
+      skipPaths: new Set(),
+    };
+    if (!resumeCtx) {
+      // 全新会话：清理已被 localStorage 侧淘汰的孤儿检查点（防止 IndexedDB 无限增长）
+      try {
+        await resumeStore.pruneOrphanSessions(SessionStorage.list().map(s => s.id));
+      } catch (_e) { /* 检查点清理失败不影响检测 */ }
+    }
+    console.log(`🧷 断点续检检查点已启用 (session=${this.currentSession.id}${resumeCtx ? ', 恢复模式' : ''})`);
 
     // Register callbacks
     if (onProgress) {
@@ -159,15 +179,17 @@ class DetectionOrchestratorImpl {
         excludePatterns: config.excludePatterns || []
       };
       
-      const { groups, rootFiles } = await scanDirectoryByGroups(directoryHandle, scanConfig);
+      const { groups, rootFiles } = resumeCtx
+        ? { groups: resumeCtx.groups, rootFiles: resumeCtx.rootFiles }
+        : await scanDirectoryByGroups(directoryHandle, scanConfig);
       
       // Calculate total files
       const totalFiles = groups.reduce((sum, g) => sum + g.files.length, 0) + rootFiles.length;
       
-      // Update session progress
+      // Update session progress（恢复模式：总数 = 已跳过 + 待处理）
       SessionStorage.updateProgress(this.currentSession.id, {
-        totalFiles: totalFiles,
-        processedFiles: 0
+        totalFiles: resumeCtx ? (resumeCtx.skipCount + totalFiles) : totalFiles,
+        processedFiles: resumeCtx ? resumeCtx.skipCount : 0
       });
       
       this.currentSession = SessionStorage.load(this.currentSession.id);
@@ -252,7 +274,17 @@ class DetectionOrchestratorImpl {
           null,  // 不传递 onReportGenerated，避免在分组完成时生成报告
           this.currentSession.id  // 传递 sessionId
         );
-        
+
+        // 断点续检：该分组有还原结果时并入本次结果（保证流式单组报告/统计完整）
+        if (resumeCtx) {
+          const rb = resumeCtx.restoredBatches.find(b => b.groupName === group.name);
+          if (rb && rb.results.length > 0) {
+            groupResult.batches.push({ id: `restored_${group.name}`, results: rb.results, status: 'completed' });
+            rb._merged = true;
+            console.log(`🧷 [断点续检] 分组 ${group.name} 已并入 ${rb.results.length} 个还原文件结果`);
+          }
+        }
+
         allResults.push(groupResult);
 
         if (streamPerUnit) {
@@ -282,6 +314,16 @@ class DetectionOrchestratorImpl {
           null,  // 不传递 onReportGenerated，避免在根目录文件完成时生成报告
           this.currentSession.id  // 传递 sessionId
         );
+
+        // 断点续检：根目录还原结果并入
+        if (resumeCtx) {
+          const rb = resumeCtx.restoredBatches.find(b => b.groupName === 'root');
+          if (rb && rb.results.length > 0) {
+            rootResult.batches.push({ id: 'restored_root', results: rb.results, status: 'completed' });
+            rb._merged = true;
+          }
+        }
+
         allResults.push(rootResult);
 
         if (streamPerUnit) {
@@ -290,6 +332,24 @@ class DetectionOrchestratorImpl {
 
         console.log(`✅ 根目录文件检测完成`);
         // 注意：报告生成已延迟到最后统一处理，避免重复生成
+      }
+
+      // ===== 断点续检：并入未在本轮处理的纯还原分组（整组都已完成的分组不会进入上面的循环）=====
+      if (resumeCtx) {
+        let restoredFileCount = 0;
+        for (const rb of resumeCtx.restoredBatches) {
+          if (rb._merged || !rb.results || rb.results.length === 0) continue;
+          allResults.push({
+            groupName: rb.groupName,
+            groupPath: rb.groupPath,
+            batches: [{ id: `restored_${rb.groupName}`, results: rb.results, status: 'completed' }],
+            aggregated: null,
+          });
+          restoredFileCount += rb.results.length;
+        }
+        if (restoredFileCount > 0) {
+          console.log(`🧷 [断点续检] 已并入 ${restoredFileCount} 个纯还原分组文件的结果`);
+        }
       }
 
       // Step 3: Complete session
@@ -564,6 +624,15 @@ class DetectionOrchestratorImpl {
       
       console.log('检测完成，分组数:', groupResults.length);
       
+      // 断点续检：会话已完成，清理本会话的检查点数据（失败/取消路径保留，供下次恢复）
+      if (this._resume?.sessionId) {
+        try {
+          await resumeStore.deleteSessionUnits(this._resume.sessionId);
+          console.log(`🧷 断点续检检查点已清理 (session=${this._resume.sessionId})`);
+        } catch (_e) { /* 清理失败不影响结果 */ }
+        this._resume = null;
+      }
+
       return this.currentSession;
 
     } catch (error) {
@@ -731,7 +800,16 @@ class DetectionOrchestratorImpl {
         });
         this.currentSession = SessionStorage.load(this.currentSession.id);
         this.notifyProgress();
-        
+
+        // ===== 断点续检：文件级跳过（已有完整检查点结果的文件不重复检测）=====
+        const resumeState = this._resume;
+        if (resumeState && resumeState.skipPaths && resumeState.skipPaths.has(file.path)) {
+          const saved = resumeState.fileUnits.get(file.path);
+          const savedDefects = (saved && Array.isArray(saved.defects)) ? saved.defects : [];
+          serverLog?.info(`[断点续检] 跳过已完成文件: ${file.path}（复用 ${savedDefects.length} 条缺陷）`);
+          return savedDefects;
+        }
+
         // Detect defects in file
         let defects = [];
         try {
@@ -740,8 +818,49 @@ class DetectionOrchestratorImpl {
           if (!projectType) {
             throw new Error('Project type is required for detection');
           }
-          
-          defects = await detectDefectsInFile(file, directoryHandle, projectType);
+
+          // ===== 断点续检：块级恢复上下文（部分完成的分块文件从断点继续）=====
+          let resumeOpts = null;
+          if (resumeState && resumeState.sessionId) {
+            const savedChunks = resumeState.chunkUnitsByPath.get(file.path) || [];
+            resumeOpts = {
+              savedChunks,
+              onChunkDone: async (info) => {
+                try {
+                  await resumeStore.saveUnit({
+                    sessionId: resumeState.sessionId,
+                    kind: 'chunk',
+                    path: file.path,
+                    scope: info?.scope || 'plain',
+                    chunkId: info?.chunkId,
+                    fingerprint: info?.fingerprint || null,
+                    defects: info?.defects || [],
+                    savedAt: Date.now(),
+                  });
+                } catch (e) {
+                  console.warn('[断点续检] 保存块检查点失败（不影响检测）:', e);
+                }
+              },
+            };
+          }
+
+          defects = await detectDefectsInFile(file, directoryHandle, projectType, undefined, resumeOpts);
+
+          // ===== 断点续检：文件完成 → 保存文件级检查点并清理该文件的块级检查点 =====
+          if (resumeState && resumeState.sessionId) {
+            try {
+              await resumeStore.saveUnit({
+                sessionId: resumeState.sessionId,
+                kind: 'file',
+                path: file.path,
+                defects,
+                savedAt: Date.now(),
+              });
+              await resumeStore.deletePathUnits(resumeState.sessionId, file.path);
+            } catch (e) {
+              console.warn('[断点续检] 保存文件检查点失败（不影响检测）:', e);
+            }
+          }
           
           // Track processed file
           SessionStorage.addProcessedFile(this.currentSession.id, {
@@ -1005,17 +1124,175 @@ class DetectionOrchestratorImpl {
   }
 
   /**
-   * Resume from incomplete session
+   * 标记僵尸会话：页面刷新/关闭时，RUNNING/RECHECKING 会话在内存中的编排器已死，
+   * localStorage 里仍停留在运行态。应用加载时调用本方法将其改为 INTERRUPTED，
+   * 使其进入"未完成会话"列表并可通过断点续检恢复。
+   * @returns {number} 标记数量
+   */
+  markInterruptedSessions() {
+    try {
+      const sessions = SessionStorage.list();
+      const activeId = this.currentSession?.id || null;
+      let marked = 0;
+      for (const s of sessions) {
+        if (!s || !s.id || s.id === activeId) continue;
+        if (s.status === SessionStatus.RUNNING || s.status === SessionStatus.RECHECKING) {
+          SessionStorage.updateStatus(s.id, SessionStatus.INTERRUPTED, '页面刷新或关闭导致检测中断');
+          marked++;
+        }
+      }
+      if (marked > 0) console.log(`🧷 [断点续检] 已标记 ${marked} 个中断会话`);
+      return marked;
+    } catch (e) {
+      console.warn('[断点续检] 标记中断会话失败:', e);
+      return 0;
+    }
+  }
+
+  /**
+   * Resume from incomplete session（断点续检入口）
+   * - 有检查点（本功能上线后的会话）：走文件级+块级恢复，并复用 startDetection
+   *   全流程（分组处理 → 统一报告 → 自动复检 → ZIP → 报告区）。
+   * - 无检查点（旧版会话）：退化为旧版清单级跳过恢复（不还原结果、不产出报告）。
    * @param {string} sessionId - Session ID to resume
-   * @param {Object} options - Resume options
+   * @param {Object} options - Resume options（与 startDetection 相同）
    * @returns {Promise<DetectionSession>} - Resumed session
    */
   async resumeFromSession(sessionId, options) {
+    // 加载检查点（IndexedDB，失败静默返回 []）
+    const units = await resumeStore.getSessionUnits(sessionId);
+    const fileUnits = new Map();
+    const chunkUnitsByPath = new Map();
+    for (const u of units) {
+      if (!u || !u.path) continue;
+      if (u.kind === 'file') {
+        fileUnits.set(u.path, u);
+      } else if (u.chunkId) {
+        if (!chunkUnitsByPath.has(u.path)) chunkUnitsByPath.set(u.path, []);
+        chunkUnitsByPath.get(u.path).push({
+          scope: u.scope || 'plain',
+          chunkId: u.chunkId,
+          defects: u.defects || [],
+          fingerprint: u.fingerprint || null,
+        });
+      }
+    }
+
+    if (fileUnits.size === 0 && chunkUnitsByPath.size === 0) {
+      console.warn(`🧷 [断点续检] 会话 ${sessionId} 无检查点数据（旧版会话或 IndexedDB 被清空），退化为清单级跳过恢复`);
+      return await this._resumeFromSessionLegacy(sessionId, options);
+    }
+
+    return await this._resumeFromSessionWithCheckpoints(sessionId, options, { fileUnits, chunkUnitsByPath });
+  }
+
+  /**
+   * 断点续检（检查点模式）：还原已完成文件的结果、从块级断点继续部分完成的文件，
+   * 然后以内部恢复模式复用 startDetection 全流程，保证产出与全新检测一致的交付物
+   * （统一报告 + 自动复检 + ZIP + 报告区）。
+   */
+  async _resumeFromSessionWithCheckpoints(sessionId, options, { fileUnits, chunkUnitsByPath }) {
     const session = SessionStorage.load(sessionId);
-    
+
     if (!session) {
       throw new Error('会话不存在');
     }
+
+    console.log(`🧷 [断点续检] 会话 ${sessionId} 检查点：文件级 ${fileUnits.size} 个，含块级断点的文件 ${chunkUnitsByPath.size} 个`);
+
+    // 跳过集合 = 文件级检查点 ∪ 历史已处理清单（老会话无检查点的文件仅跳过、结果无法还原）
+    const skipPaths = new Set(fileUnits.keys());
+    const processedList = session.results?.processedFilesList || [];
+    for (const f of processedList) {
+      if (f?.path) skipPaths.add(f.path);
+    }
+
+    // 同步 processedFilesList（页面可能在"保存检查点之后、记录清单之前"中断）
+    const listPaths = new Set(processedList.map(f => f?.path));
+    let synced = 0;
+    for (const [path, unit] of fileUnits) {
+      if (!listPaths.has(path)) {
+        SessionStorage.addProcessedFile(sessionId, {
+          path,
+          name: path.split('/').pop(),
+          defectsFound: (unit.defects || []).length,
+        });
+        synced++;
+      }
+    }
+    if (synced > 0) console.log(`🧷 [断点续检] 已补记 ${synced} 个已完成文件的清单`);
+
+    // 还原结果按分组聚合（供统一报告/流式单组报告/复检/ZIP 使用）
+    const restoredByGroup = new Map();
+    const bucketOf = (filePath) => {
+      const parts = String(filePath).split('/').filter(p => p && p !== '.');
+      return parts.length <= 1 ? { name: 'root', path: '.' } : { name: parts[0], path: parts[0] };
+    };
+    for (const [path, unit] of fileUnits) {
+      const b = bucketOf(path);
+      if (!restoredByGroup.has(b.name)) restoredByGroup.set(b.name, { groupPath: b.path, results: [] });
+      restoredByGroup.get(b.name).results.push({
+        file: { path, name: path.split('/').pop() },
+        filePath: path,
+        defects: unit.defects || [],
+      });
+    }
+    const restoredBatches = Array.from(restoredByGroup.entries()).map(([groupName, v]) => ({
+      groupName,
+      groupPath: v.groupPath,
+      results: v.results,
+    }));
+
+    // 重扫目录并过滤剩余工作集
+    if (!options.directoryHandle) {
+      throw new Error('恢复检测需要提供目录句柄（directoryHandle）');
+    }
+    const scanConfig = {
+      fileTypes: session.config.fileTypes || ['.h', '.cpp', '.hpp', '.cc', '.cxx'],
+      excludePatterns: session.config.excludePatterns || []
+    };
+    const { groups, rootFiles } = await scanDirectoryByGroups(options.directoryHandle, scanConfig);
+    const remainingGroups = groups
+      .map(g => ({ ...g, files: g.files.filter(f => !skipPaths.has(f.path)) }))
+      .filter(g => g.files.length > 0);
+    const remainingRootFiles = rootFiles.filter(f => !skipPaths.has(f.path));
+    const remainingTotal = remainingGroups.reduce((sum, g) => sum + g.files.length, 0) + remainingRootFiles.length;
+    console.log(`🧷 [断点续检] 待检测 ${remainingTotal} 个文件（已跳过 ${skipPaths.size} 个）`);
+
+    if (remainingTotal === 0) {
+      // 所有文件均已有结果（如复检阶段被中断）→ 仍走完整收尾（含复检/报告/ZIP）
+      console.log('🧷 [断点续检] 检测部分已全部完成，直接进入报告/复检收尾阶段');
+    }
+
+    const resumeState = { sessionId, fileUnits, chunkUnitsByPath, skipPaths };
+    return await this.startDetection({
+      ...options,
+      config: session.config, // 沿用中断前的检测配置
+      resumeFromLast: false,
+      _resumeContext: {
+        session,
+        groups: remainingGroups,
+        rootFiles: remainingRootFiles,
+        restoredBatches,
+        resumeState,
+        skipCount: skipPaths.size,
+      },
+    });
+  }
+
+  /**
+   * 旧版恢复路径（无检查点数据时的兜底）：文件清单级跳过，不还原已处理文件的结果，
+   * 恢复完成后不产出统一报告（历史行为，仅为兼容本功能上线前创建的会话保留）。
+   */
+  async _resumeFromSessionLegacy(sessionId, options) {
+    const session = SessionStorage.load(sessionId);
+
+    if (!session) {
+      throw new Error('会话不存在');
+    }
+
+    // 旧版路径无检查点：清空恢复状态，避免误用上次运行的跳过集合/块级上下文
+    this._resume = null;
 
     // Set as current session
     this.currentSession = session;
@@ -1165,6 +1442,8 @@ class DetectionOrchestratorImpl {
    * @returns {boolean} - Success status
    */
   deleteSession(sessionId) {
+    // 断点续检：同步清理 IndexedDB 检查点（避免孤儿数据）
+    resumeStore.deleteSessionUnits(sessionId).catch(() => { /* 清理失败忽略 */ });
     return SessionStorage.delete(sessionId);
   }
 

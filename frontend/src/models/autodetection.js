@@ -61,6 +61,17 @@ const AutoDetectionAPI = {
     }
   },
 
+  // Resume interrupted detection session（断点续检）
+  resumeSession: async (sessionId, config = null) => {
+    try {
+      const result = await detectionService.resumeSession(sessionId, config);
+      return result;
+    } catch (error) {
+      console.error("Error resuming detection:", error);
+      return { success: false, error: error.message };
+    }
+  },
+
   // Set report generated callback
   setOnReportGenerated: (callback) => {
     detectionService.setOnReportGenerated(callback);

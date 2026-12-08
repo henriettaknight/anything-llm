@@ -441,13 +441,49 @@ async function findPairedHeaderFile(implFile, directoryHandle) {
 }
 
 /**
+ * 内容指纹（断点续检用）：长度 + 行数。内容变化（编辑/换版本）后指纹不匹配，
+ * 该文件已保存的块级检查点整体失效，自动回退为全量重检，避免行号错位。
+ */
+function _fingerprintOf(content) {
+  const text = String(content ?? '');
+  return `${text.length}:${text.split('\n').length}`;
+}
+
+/**
+ * 从 resumeOpts.savedChunks 构造某 scope 的分块恢复上下文（Map + 回调包装）。
+ * @param {Object} resumeOpts - { savedChunks: [{scope, chunkId, defects, fingerprint}], onChunkDone }
+ * @param {string} scope - 'plain' | 'hdr' | 'impl'
+ * @param {string} fingerprint - 当前内容的指纹（不匹配的检查点被丢弃）
+ */
+function _buildChunkResume(resumeOpts, scope, fingerprint) {
+  if (!resumeOpts || !Array.isArray(resumeOpts.savedChunks) || resumeOpts.savedChunks.length === 0) return null;
+  const completed = new Map();
+  for (const c of resumeOpts.savedChunks) {
+    if (!c || !c.chunkId) continue;
+    if ((c.scope || 'plain') !== scope) continue;
+    if (c.fingerprint && c.fingerprint !== fingerprint) continue; // 内容已变化，检查点失效
+    completed.set(c.chunkId, c.defects || []);
+  }
+  return {
+    completed,
+    onChunkDone: async (chunkId, defects) => {
+      await resumeOpts.onChunkDone?.({ scope, chunkId, defects, fingerprint });
+    },
+  };
+}
+
+/**
  * Detect defects in a single file
  * @param {Object} fileInfo - File information
  * @param {FileSystemDirectoryHandle} [directoryHandle] - Directory handle
  * @param {string} projectType - Project type ('ue_cpp' or 'ue_blueprint')
+ * @param {string} [moduleNameOverride] - 模块名覆盖
+ * @param {Object} [resumeOpts] - 断点续检上下文：{ savedChunks, onChunkDone }。
+ *        savedChunks 为该文件此前已完成的块检查点；onChunkDone(scope, chunkId, defects, fingerprint)
+ *        在每块成功后回调（由编排器持久化）。文件级跳过由编排器在上层完成。
  * @returns {Promise<DefectDetectionResult[]>} - List of detected defects
  */
-export async function detectDefectsInFile(fileInfo, directoryHandle, projectType, moduleNameOverride) {
+export async function detectDefectsInFile(fileInfo, directoryHandle, projectType, moduleNameOverride, resumeOpts = null) {
   // Validate required parameters
   if (!projectType) {
     throw new Error('Project type is required for detection');
@@ -517,12 +553,16 @@ export async function detectDefectsInFile(fileInfo, directoryHandle, projectType
       // —— 方案 5：超大 头+实现 协同分块 ——
       if (isHeader && pairedImpl && combinedEst > CHUNK_THRESHOLD * 2) {
         serverLog?.info(`[大文件闸门·方案5] ${fileInfo.name} + ${pairedImpl.path} 合并估算 ${combinedEst} 超过 ${CHUNK_THRESHOLD * 2}，走头/实现分别分块`);
+        // 断点续检：头/实现各自指纹（内容变化则对应 scope 检查点失效）
+        const headerResume = resumeOpts ? _buildChunkResume(resumeOpts, 'hdr', _fingerprintOf(content)) : null;
+        const implResume = resumeOpts ? _buildChunkResume(resumeOpts, 'impl', _fingerprintOf(pairedImpl.content)) : null;
         const result = await detectLargeHeaderWithImpl({
           headerFileInfo: fileInfo,
           headerContent: content,
           implFileInfo: { name: pairedImpl.path.split('/').pop(), path: pairedImpl.path },
           implContent: pairedImpl.content,
           projectType,
+          resume: (headerResume || implResume) ? { header: headerResume, impl: implResume } : null,
         });
         if (result && result.coverage) {
           const cov = result.coverage;
@@ -568,6 +608,8 @@ export async function detectDefectsInFile(fileInfo, directoryHandle, projectType
           headerRef,
           fileStructure,
           moduleName: moduleNameOverride,
+          // 断点续检：普通分块路径（scope='plain'）的检查点
+          resume: resumeOpts ? _buildChunkResume(resumeOpts, 'plain', _fingerprintOf(content)) : null,
         });
         if (chunkResult && chunkResult.coverage) {
           const cov = chunkResult.coverage;

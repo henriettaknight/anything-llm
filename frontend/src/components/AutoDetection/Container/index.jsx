@@ -36,10 +36,37 @@ export default function AutoDetectionContainer() {
     outputDirMode: "input", // input(默认) | parent | fixed | custom
     customOutputDirHandle: null,
   });
+  // 断点续检：可恢复的中断会话（页面刷新/关闭导致）
+  const [interruptedSession, setInterruptedSession] = useState(null);
+  const [isResuming, setIsResuming] = useState(false);
 
   // Load initial config and reports on mount
   useEffect(() => {
     loadInitialData();
+  }, []);
+
+  // 断点续检：挂载时标记僵尸会话（RUNNING/RECHECKING 但编排器已死），并提示可恢复的中断会话
+  useEffect(() => {
+    (async () => {
+      try {
+        const { detectionOrchestrator } = await import("@/utils/AutoDetectionEngine/services/detectionOrchestrator.js");
+        detectionOrchestrator.markInterruptedSessions();
+        const incomplete = (await detectionOrchestrator.loadIncompleteSessions()) || [];
+        if (incomplete.length > 0) {
+          const s = incomplete[0]; // 最新的一条（列表按创建时间倒序）
+          setInterruptedSession({
+            id: s.id,
+            processedFiles: s.processedFiles || 0,
+            totalFiles: s.totalFiles || 0,
+            percentage: s.percentage || 0,
+            createdAt: s.createdAt,
+          });
+          console.log("🧷 [断点续检] 发现可恢复的中断会话:", s.id);
+        }
+      } catch (e) {
+        console.warn("[断点续检] 检测中断会话失败:", e);
+      }
+    })();
   }, []);
 
   const applyModelOverride = useCallback((override) => {
@@ -464,6 +491,54 @@ export default function AutoDetectionContainer() {
     }
   };
 
+  // 断点续检：从中断会话的检查点恢复检测（已完成的文件/分块不重复送 AI）
+  const resumeInterruptedDetection = async () => {
+    if (!interruptedSession || isResuming) return;
+    setIsResuming(true);
+    try {
+      // 恢复需要目录句柄（沿用上次授权，IndexedDB 里存有 handle）
+      const handle = await AutoDetectionAPI.restoreDirectoryHandle();
+      if (!handle) {
+        const errorMsg = t(
+          "autodetection.resume.noDirectory",
+          "未找到检测目录授权，请重新选择目录后再恢复"
+        );
+        setStatus((prev) => ({ ...prev, status: "error", error: errorMsg }));
+        return;
+      }
+      const detectionService = (await import("@/services/autoDetection/detectionService.js")).default;
+      detectionService.setDirectoryHandle(handle);
+
+      // 复用与 startDetection 相同的报告回调（报告区/流式单组报告即时刷新）
+      AutoDetectionAPI.setOnReportGenerated(async (groupReport) => {
+        await handleGroupReportGenerated(groupReport);
+      });
+      AutoDetectionAPI.setOnUnitReportGenerated(async (unitReport) => {
+        await handleGroupReportGenerated(unitReport);
+      });
+
+      const result = await AutoDetectionAPI.resumeSession(interruptedSession.id);
+      if (result.success) {
+        setInterruptedSession(null);
+        setStatus((prev) => ({ ...prev, status: "running", error: null }));
+      } else {
+        const errorMsg = typeof result.error === "string"
+          ? result.error
+          : result.error?.message || t("autodetection.resume.failed", "恢复检测失败");
+        setStatus((prev) => ({ ...prev, status: "error", error: errorMsg }));
+      }
+    } catch (error) {
+      console.error("Failed to resume detection:", error);
+      setStatus((prev) => ({
+        ...prev,
+        status: "error",
+        error: error?.message || String(error),
+      }));
+    } finally {
+      setIsResuming(false);
+    }
+  };
+
   const stopDetection = async () => {
     try {
       const result = await AutoDetectionAPI.stop();
@@ -587,6 +662,46 @@ export default function AutoDetectionContainer() {
               onModelChanged={applyModelOverride}
             />
           </div>
+
+          {/* 断点续检：中断会话恢复横幅 */}
+          {interruptedSession && !["running", "rechecking"].includes(status.status) && (
+            <div className="mb-6 rounded-lg border border-yellow-500/40 bg-yellow-500/10 p-4">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="text-sm text-theme-text-primary">
+                  <div className="font-medium">
+                    {t("autodetection.resume.bannerTitle", "检测会话曾中断")}
+                  </div>
+                  <div className="mt-1 text-theme-text-secondary">
+                    {t(
+                      "autodetection.resume.bannerDetail",
+                      "上次检测到 {{processed}}/{{total}} 个文件时被中断（页面刷新/关闭）。已完成的文件与分块不会重复检测，可从断点继续。",
+                      { processed: interruptedSession.processedFiles, total: interruptedSession.totalFiles || "?" }
+                    )}
+                  </div>
+                </div>
+                <div className="flex shrink-0 gap-2">
+                  <button
+                    type="button"
+                    onClick={resumeInterruptedDetection}
+                    disabled={isResuming}
+                    className="rounded-lg bg-theme-accent-primary px-4 py-2 text-sm font-medium text-white transition hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {isResuming
+                      ? t("autodetection.resume.resuming", "恢复中...")
+                      : t("autodetection.resume.resumeBtn", "从断点恢复")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInterruptedSession(null)}
+                    disabled={isResuming}
+                    className="rounded-lg border border-theme-border px-4 py-2 text-sm text-theme-text-secondary transition hover:bg-theme-bg-secondary disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {t("autodetection.resume.dismissBtn", "忽略")}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Error Message */}
           {status.error && (

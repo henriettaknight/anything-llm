@@ -1023,6 +1023,15 @@ const TRANSLATIONS = {
     title: "代码评审",
     description: "代码缺陷检测",
     loading: "加载中...",
+    resume: {
+      bannerTitle: "检测会话曾中断",
+      bannerDetail: "上次检测到 {{processed}}/{{total}} 个文件时被中断（页面刷新/关闭）。已完成的文件与分块不会重复检测，可从断点继续。",
+      resumeBtn: "从断点恢复",
+      resuming: "恢复中...",
+      dismissBtn: "忽略",
+      noDirectory: "未找到检测目录授权，请重新选择目录后再恢复",
+      failed: "恢复检测失败",
+    },
     modelSelector: {
       title: "检测模型",
       switched: "已切换到",

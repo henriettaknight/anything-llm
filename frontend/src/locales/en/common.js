@@ -1138,6 +1138,15 @@ const TRANSLATIONS = {
     description: "Code defect detection",
     loading: "Loading...",
     error: "Error",
+    resume: {
+      bannerTitle: "Detection session was interrupted",
+      bannerDetail: "Last detection was interrupted at {{processed}}/{{total}} files (page refresh/close). Completed files and chunks will not be re-detected — resume from the checkpoint.",
+      resumeBtn: "Resume from checkpoint",
+      resuming: "Resuming...",
+      dismissBtn: "Dismiss",
+      noDirectory: "No directory authorization found. Please re-select the directory before resuming",
+      failed: "Failed to resume detection",
+    },
     modelSelector: {
       title: "Detection Model",
       switched: "Switched to",

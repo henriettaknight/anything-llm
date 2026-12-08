@@ -290,9 +290,12 @@ function locateChunkDefects(defects, fileContent, chunk, fileInfo) {
  *        帮助模型判断成员真实类型；不参与检测、不参与行号定位）
  * @param {{summary:string, ranges:Array, lines:Array}} [params.fileStructure] 当前被分块文件自身的结构骨架（方案 4）。
  *        超大 .h 自身分块时由调用方预生成后传入，使模型感知"当前块位于哪个类/命名空间"。
+ * @param {Object} [params.resume] 断点续检上下文：
+ *   - resume.completed: Map<chunkId, defects[]> 已完成块的检查点（chunkId 形如 "L12-250"，按行区间稳定）
+ *   - resume.onChunkDone: async (chunkId, defects) => void 每块成功后回调（调用方负责持久化检查点）
  * @returns {Promise<{defects:Array,coverage:Object,manifest:Array,mode:string}>}
  */
-export async function detectLargeFileDefects({ fileInfo, fileContent, projectType, headerRef, fileStructure, moduleName }) {
+export async function detectLargeFileDefects({ fileInfo, fileContent, projectType, headerRef, fileStructure, moduleName, resume }) {
   const serverLog = getServerLog();
   const detectionStartTime = Date.now();
   const totalLines = (fileContent || '').split('\n').length;
@@ -348,10 +351,28 @@ export async function detectLargeFileDefects({ fileInfo, fileContent, projectTyp
     let aggregatedPrompt = '';
     let aggregatedResponse = '';
     const chunkUsages = [];
+    // 断点续检：已完成块检查点与回调（缺失时静默走全新检测）
+    const completedChunks = (resume && resume.completed instanceof Map && resume.completed.size > 0) ? resume.completed : null;
+    const onChunkDone = (resume && typeof resume.onChunkDone === 'function') ? resume.onChunkDone : null;
     for (let i = 0; i < chunks.length; i++) {
       const ch = chunks[i];
       const currentScope = lineScopes ? locateScopeForChunk(lineScopes, ch.startLine, ch.endLine) : '';
       serverLog?.info(`[大文件闸门] 处理块 ${i + 1}/${chunks.length}：行 ${ch.startLine}-${ch.endLine}${currentScope ? `（位于 ${currentScope}）` : ''}`);
+
+      // ===== 断点续检：命中检查点的块直接复用结果，跳过 AI 调用 =====
+      const chunkId = `L${ch.startLine}-${ch.endLine}`;
+      const savedChunk = completedChunks ? completedChunks.get(chunkId) : undefined;
+      if (savedChunk) {
+        const savedDefects = Array.isArray(savedChunk) ? savedChunk : [];
+        allDefects.push(...savedDefects);
+        chunkUsages.push(null); // 复用块无 usage，与"任一块缺 usage 则整文件走估算"配合
+        coverage.successChunks++;
+        coverage.coveredLines += (ch.endLine - ch.startLine + 1);
+        coverage.chunks.push({ startLine: ch.startLine, endLine: ch.endLine, covered: true, defects: savedDefects.length, resumed: true });
+        serverLog?.info(`[断点续检] 块 ${i + 1}/${chunks.length}（${chunkId}）命中检查点，跳过 AI 调用，复用 ${savedDefects.length} 条缺陷`);
+        continue;
+      }
+
       try {
         const chunkResult = await detectSingleChunk({
           fileInfo,
@@ -375,6 +396,15 @@ export async function detectLargeFileDefects({ fileInfo, fileContent, projectTyp
         coverage.successChunks++;
         coverage.coveredLines += (ch.endLine - ch.startLine + 1);
         coverage.chunks.push({ startLine: ch.startLine, endLine: ch.endLine, covered: true, defects: located.length });
+
+        // ===== 断点续检：块成功后立即持久化检查点（页面中断时下次从此块之后继续）=====
+        if (onChunkDone) {
+          try {
+            await onChunkDone(chunkId, located);
+          } catch (ckptErr) {
+            serverLog?.warn(`[断点续检] 保存块 ${chunkId} 检查点失败（不影响检测）: ${ckptErr?.message || ckptErr}`);
+          }
+        }
       } catch (chunkErr) {
         coverage.failedChunks++;
         coverage.fullyCovered = false;
@@ -450,7 +480,7 @@ export async function detectLargeFileDefects({ fileInfo, fileContent, projectTyp
  * @param {string} params.projectType 项目类型
  * @returns {Promise<{defects:Array,coverage:Object,manifest:Array,mode:string}>}
  */
-export async function detectLargeHeaderWithImpl({ headerFileInfo, headerContent, implFileInfo, implContent, projectType }) {
+export async function detectLargeHeaderWithImpl({ headerFileInfo, headerContent, implFileInfo, implContent, projectType, resume }) {
   const serverLog = getServerLog();
 
   const headerLines = (headerContent || '').split('\n').length;
@@ -468,6 +498,8 @@ export async function detectLargeHeaderWithImpl({ headerFileInfo, headerContent,
       projectType,
       // 头自身检测时，不再额外反向配对（已是头），仅注入自身结构骨架
       fileStructure: headerStructure,
+      // 断点续检：头部分块的检查点
+      resume: resume?.header || null,
     });
     if (headerResult && headerResult.defects) merged.push(...headerResult.defects);
     if (headerResult && headerResult.coverage) subCoverages.push({ role: 'header', ...headerResult.coverage });
@@ -490,6 +522,8 @@ export async function detectLargeHeaderWithImpl({ headerFileInfo, headerContent,
       headerRef: { content: headerContent, path: headerPath },
       headerSkeleton,
       headerPath,
+      // 断点续检：实现部分块的检查点
+      resume: resume?.impl || null,
     });
     if (implResult && implResult.defects) merged.push(...implResult.defects);
     if (implResult && implResult.coverage) subCoverages.push({ role: 'impl', ...implResult.coverage });
